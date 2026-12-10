@@ -14,6 +14,9 @@ Python 3.11 + PySide6 + NumPy + OpenCV (headless) + Pillow.
 - El .exe guarda los fallos al arrancar en `%TEMP%\FotoFacil-error.txt`. Con la variable `FOTOFACIL_TRAZA=<archivo>`
   anota inicio y cierre (con la pila). En las pruebas del 2026-12-10 el .exe se cerró solo 3 veces de ~25, con código 0
   y sin error; después no se reprodujo en 12 intentos con la traza. Si vuelve a pasar, usar la traza.
+- Actualizaciones: la comprobación va en un hilo de Python daemon y el resultado llega por una señal a un QObject
+  del hilo principal (`updater._Receiver`). Con un QThread, cerrar mientras buscaba hacía que Windows matara el
+  proceso con 0xC0000409 (arreglado en 1.0.1).
 
 ## Estructura (`fotofacil/`)
 - `document.py`: `ImageDoc` (capas, selección, historial, composición) y `Layer`. Modos de fusión en `BLEND_MODES`.
