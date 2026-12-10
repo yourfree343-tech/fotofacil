@@ -4,6 +4,8 @@
 
 Editor de imágenes con capas para Windows 10 y 11, de **Agencia Daga**.
 
+![FotoFácil en tema claro](docs/captura.png)
+
 ## Instalar
 1. Descarga `FotoFacil-<versión>-instalador.exe` de la página de [versiones](../../releases/latest).
 2. Ábrelo. Si Windows muestra «Windows protegió su PC», pulsa **Más información > Ejecutar de todas formas**
@@ -20,7 +22,9 @@ El programa busca actualizaciones al iniciarse (se puede desactivar en el menú 
   con vista previa.
 - **Filtros:** desenfoques, enfocar, ruido, pixelar, viñeta, relieve, bordes.
 - **Archivos:** PSD de Photoshop con capas, OpenRaster, PNG, JPG, WebP, BMP y TIFF.
-- Varias imágenes en pestañas, historial de 40 pasos, tema claro y oscuro.
+- Varias imágenes en pestañas, historial de 40 pasos, tema claro y oscuro:
+
+![FotoFácil en tema oscuro](docs/captura_oscuro.png)
 
 ## Desarrollo
 Python 3.11 + PySide6 + NumPy + OpenCV + Pillow.
