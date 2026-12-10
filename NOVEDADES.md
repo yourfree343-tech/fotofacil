@@ -1,5 +1,8 @@
 # Novedades
 
+## 1.0.1
+- Arreglado: si se cerraba el programa justo mientras buscaba actualizaciones (los primeros segundos), Windows podía cerrarlo con un error.
+
 ## 1.0.0
 Primera versión de FotoFácil, editor de imágenes con capas:
 - Capas con opacidad, 12 modos de fusión, mostrar u ocultar, duplicar, combinar, aplanar y transformar (escalar, girar, voltear).

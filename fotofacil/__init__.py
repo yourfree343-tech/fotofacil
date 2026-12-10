@@ -1,5 +1,5 @@
 """FotoFácil: editor de imágenes con capas para Windows."""
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 __author__ = "Agencia Daga"
 __publisher__ = "Agencia Daga"
 APP_NAME = "FotoFácil"
