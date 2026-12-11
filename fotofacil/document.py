@@ -6,7 +6,12 @@
   Regla: nunca modificar en el sitio una imagen o una máscara que ya esté en el historial
   (QPainter separa la copia él solo; con numpy hay que crear siempre una imagen nueva).
 - La selección es una máscara numpy uint8 del tamaño del lienzo (0 = fuera, 255 = dentro), o None.
+- Máscara de capa (`Layer.mask`): numpy uint8 del tamaño de la imagen de la capa (255 = se ve), o None. Como la
+  selección, nunca se modifica en el sitio. `mask_on` la activa o desactiva.
+- Capa de ajuste (`Layer.adjust = {"key": ..., "vals": {...}}`): su imagen está vacía (del tamaño del lienzo) y
+  al componer cambia los colores de lo que tiene debajo, con su opacidad y su máscara.
 """
+import copy
 from contextlib import contextmanager
 
 import numpy as np
@@ -47,14 +52,17 @@ def new_image(w, h, color=None):
 
 
 class Layer:
-    def __init__(self, name, image, x=0, y=0, visible=True, opacity=1.0, blend="normal", text=None):
+    def __init__(self, name, image, x=0, y=0, visible=True, opacity=1.0, blend="normal", text=None,
+                 mask=None, mask_on=True, adjust=None):
         self.name, self.image, self.x, self.y = name, image, x, y
         self.visible, self.opacity, self.blend, self.text = visible, opacity, blend, text
+        self.mask, self.mask_on, self.adjust = mask, mask_on, adjust
 
     def copy(self):
-        """Copia ligera: la imagen se comparte hasta que se pinte en una de las dos."""
+        """Copia ligera: la imagen y la máscara se comparten hasta que se pinte en una de las dos."""
         return Layer(self.name, QImage(self.image), self.x, self.y, self.visible, self.opacity, self.blend,
-                     dict(self.text) if self.text else None)
+                     dict(self.text) if self.text else None, self.mask, self.mask_on,
+                     copy.deepcopy(self.adjust) if self.adjust else None)
 
     def rect(self):
         return QRect(self.x, self.y, self.image.width(), self.image.height())
@@ -89,6 +97,9 @@ class ImageDoc(QObject):
         self.dirty = False
         self.saved_pos = 0
         self.live = {}               # índice de capa → imagen provisional (vista previa al pintar o ajustar)
+        self.live_mask = {}          # índice de capa → máscara provisional (al pintar en la máscara)
+        self.edit_mask = False       # ¿se pinta en la máscara de la capa activa?
+        self._masked = {}            # caché de capas con la máscara aplicada
         self.cache = new_image(self.width, self.height)
         self._sel_cache = None
         self.history = [State("Nuevo", self)]
@@ -103,6 +114,11 @@ class ImageDoc(QObject):
     def layer(self):
         return self.layers[self.active] if self.layers else None
 
+    def painting_mask(self):
+        """¿Las herramientas trabajan en la máscara de la capa activa? (siempre en las capas de ajuste)"""
+        l = self.layer
+        return l is not None and l.mask is not None and (self.edit_mask or bool(l.adjust))
+
     def set_initial_label(self, label):
         self.history[0].label = label
         self.historyChanged.emit()
@@ -116,6 +132,9 @@ class ImageDoc(QObject):
 
     def commit(self, label):
         self.live.clear()
+        self.live_mask.clear()
+        if self.layer is None or self.layer.mask is None:
+            self.edit_mask = False
         del self.history[self.pos + 1:]
         self.history.append(State(label, self))
         if len(self.history) > MAX_HISTORY:
@@ -142,6 +161,9 @@ class ImageDoc(QObject):
         self.pos = i
         self.dirty = self.pos != self.saved_pos
         self.live.clear()
+        self.live_mask.clear()
+        if self.layer is None or self.layer.mask is None:
+            self.edit_mask = False
         self._sel_cache = None
         if size_changed:
             self.cache = new_image(self.width, self.height)
@@ -177,16 +199,87 @@ class ImageDoc(QObject):
 
     # ------------------------------------------------------------ composición
     def render(self, painter, rect=None, layers=None, live=True):
-        """Pinta las capas visibles (de abajo arriba) con su opacidad y modo de fusión."""
+        """Pinta las capas visibles (de abajo arriba) con su opacidad, modo de fusión, máscara y ajustes.
+
+        `rect` (coordenadas del lienzo) limita lo que hace falta calcular; el pintor debe estar sobre una QImage.
+        """
+        use_live = live and layers is None
         for i, l in enumerate(self.layers if layers is None else layers):
             if not l.visible or l.opacity <= 0:
                 continue
-            img = self.live.get(i, l.image) if (live and layers is None) else l.image
+            mask = (self.live_mask.get(i, l.mask) if use_live else l.mask) if l.mask_on else None
+            if l.adjust:
+                self._render_adjust(painter, l, mask, rect)
+                continue
+            img = self.live.get(i, l.image) if use_live else l.image
+            pos = QPoint(l.x, l.y)
+            if mask is not None:
+                if use_live and i in self.live_mask:
+                    img, pos = self._masked_part(img, mask, l, rect)
+                else:
+                    img = self._masked_image(img, mask)
+                if img is None:
+                    continue
             painter.setCompositionMode(QT_MODE.get(l.blend, QPainter.CompositionMode_SourceOver))
             painter.setOpacity(l.opacity)
-            painter.drawImage(QPoint(l.x, l.y), img)
+            painter.drawImage(pos, img)
         painter.setOpacity(1)
         painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
+
+    def _masked_image(self, img, mask):
+        key = img.cacheKey()
+        hit = self._masked.get(key)
+        if hit is not None and hit[0] is mask:
+            return hit[1]
+        out = ops.apply_mask(img, mask)
+        if len(self._masked) > 32:
+            self._masked.clear()
+        self._masked[key] = (mask, out)
+        return out
+
+    @staticmethod
+    def _masked_part(img, mask, l, rect):
+        """Solo el trozo de la capa que cae en `rect`, con la máscara (mientras se pinta en ella)."""
+        r = QRect(l.x, l.y, img.width(), img.height())
+        if rect is not None:
+            r = r.intersected(rect)
+        if r.isEmpty():
+            return None, None
+        lr = r.translated(-l.x, -l.y)
+        part = img.copy(lr)
+        m = ops.mask_region(mask, lr.x(), lr.y(), lr.width(), lr.height())
+        return ops.apply_mask(part, m), r.topLeft()
+
+    def _render_adjust(self, painter, l, mask, rect):
+        """Capa de ajuste: cambia los colores de lo ya pintado debajo, con su opacidad y su máscara."""
+        dev = painter.device()
+        if not isinstance(dev, QImage):
+            return
+        t = painter.transform()
+        ox, oy = round(t.dx()), round(t.dy())
+        full = QRect(0, 0, dev.width(), dev.height())
+        reg = full if rect is None else rect.translated(ox, oy).intersected(full)
+        if reg.isEmpty():
+            return
+        part = dev.copy(reg)
+        below = ops.to_premul(part).astype(np.float32)
+        try:
+            adj = ops.run_adjust(l.adjust["key"], ops.to_rgba(part), l.adjust.get("vals") or {})
+        except Exception:
+            return
+        after = ops.to_premul(ops.from_rgba(adj)).astype(np.float32)
+        k = np.full(below.shape[:2], l.opacity, np.float32)
+        if mask is not None:
+            m = ops.mask_region(mask, reg.x() - (l.x + ox), reg.y() - (l.y + oy), reg.width(), reg.height())
+            k *= m.astype(np.float32) / 255
+        out = below + (after - below) * k[..., None]
+        painter.save()
+        painter.resetTransform()
+        painter.setClipping(False)
+        painter.setOpacity(1)
+        painter.setCompositionMode(QPainter.CompositionMode_Source)
+        painter.drawImage(reg.topLeft(), ops.from_premul(np.clip(np.round(out), 0, 255)))
+        painter.restore()
 
     def composite(self, rect=None):
         """Actualiza la imagen combinada (self.cache) en `rect` (o entera) y avisa para repintar."""
@@ -201,7 +294,7 @@ class ImageDoc(QObject):
         p.setCompositionMode(QPainter.CompositionMode_Source)
         p.fillRect(r, Qt.transparent)
         p.setCompositionMode(QPainter.CompositionMode_SourceOver)
-        self.render(p)
+        self.render(p, r)
         p.end()
         self.changed.emit(QRect() if r == full else r)
 
@@ -217,9 +310,14 @@ class ImageDoc(QObject):
         self.live[index] = image
         self.composite(rect)
 
+    def set_live_mask(self, index, mask, rect=None):
+        self.live_mask[index] = mask
+        self.composite(rect)
+
     def clear_live(self):
-        if self.live:
+        if self.live or self.live_mask:
             self.live.clear()
+            self.live_mask.clear()
             self.composite()
 
     # ------------------------------------------------------------ selección
@@ -263,6 +361,8 @@ class ImageDoc(QObject):
         p = QPainter(img)
         p.drawImage(QPoint(r.x() - u.x(), r.y() - u.y()), layer.image)
         p.end()
+        if layer.mask is not None:
+            layer.mask = ops.mask_region(layer.mask, u.x() - r.x(), u.y() - r.y(), u.width(), u.height())
         layer.image, layer.x, layer.y = img, u.x(), u.y()
 
     def apply_masked(self, layer, new_img, sel=None):
@@ -335,6 +435,9 @@ class ImageDoc(QObject):
             nw = max(1, round(l.image.width() * sx))
             nh = max(1, round(l.image.height() * sy))
             l.image = ops.resize_premul(l.image, nw, nh, method)
+            if l.mask is not None:
+                import cv2
+                l.mask = cv2.resize(l.mask, (nw, nh), interpolation=cv2.INTER_LINEAR)
             l.x, l.y = round(l.x * sx), round(l.y * sy)
             l.text = None
         if self.selection is not None:
@@ -354,6 +457,8 @@ class ImageDoc(QObject):
             p = QPainter(img)
             p.drawImage(QPoint(bottom.x, bottom.y), bottom.image)
             p.end()
+            if bottom.mask is not None:
+                bottom.mask = ops.mask_region(bottom.mask, -bottom.x, -bottom.y, w, h)
             bottom.image, bottom.x, bottom.y = img, 0, 0
         if self.selection is not None:
             m = np.zeros((h, w), np.uint8)
@@ -386,7 +491,11 @@ class ImageDoc(QObject):
             lr = l.rect().intersected(r)
             if lr.isEmpty():
                 l.image, l.x, l.y = new_image(1, 1), 0, 0
+                if l.mask is not None:
+                    l.mask = np.full((1, 1), 255, np.uint8)
             else:
+                if l.mask is not None:
+                    l.mask = ops.mask_region(l.mask, lr.x() - l.x, lr.y() - l.y, lr.width(), lr.height())
                 l.image = l.image.copy(lr.translated(-l.x, -l.y))
                 l.x, l.y = lr.x() - r.x(), lr.y() - r.y()
         if self.selection is not None:
@@ -401,6 +510,8 @@ class ImageDoc(QObject):
         for l in self.layers:
             x, y, w, h = l.x, l.y, l.image.width(), l.image.height()
             l.image = l.image.transformed(t)
+            if l.mask is not None:
+                l.mask = np.ascontiguousarray(np.rot90(l.mask, {90: -1, 180: 2, 270: 1}[deg]))
             if deg == 90:
                 l.x, l.y = H - y - h, x
             elif deg == 180:
@@ -419,6 +530,8 @@ class ImageDoc(QObject):
     def flip_image(self, horizontal=True):
         for l in self.layers:
             l.image = l.image.flipped(Qt.Horizontal if horizontal else Qt.Vertical)
+            if l.mask is not None:
+                l.mask = np.ascontiguousarray(l.mask[:, ::-1] if horizontal else l.mask[::-1])
             if horizontal:
                 l.x = self.width - l.x - l.image.width()
             else:
@@ -439,7 +552,9 @@ class ImageDoc(QObject):
         if i <= 0:
             return False
         lo, up = self.layers[i - 1], self.layers[i]
-        u = lo.rect().united(up.rect())
+        if lo.adjust:
+            return False
+        u = lo.rect().united(up.rect()) if not up.adjust else lo.rect()
         img = new_image(u.width(), u.height())
         p = QPainter(img)
         p.translate(-u.x(), -u.y())
@@ -448,7 +563,7 @@ class ImageDoc(QObject):
         b = up.copy()
         self.render(p, layers=[a, b] if up.visible else [a])
         p.end()
-        lo.image, lo.x, lo.y, lo.text = img, u.x(), u.y(), None
+        lo.image, lo.x, lo.y, lo.text, lo.mask = img, u.x(), u.y(), None, None
         del self.layers[i]
         self.active = i - 1
         return True
@@ -465,12 +580,23 @@ class ImageDoc(QObject):
         self.active = self.layers.index(merged)
         return True
 
+    def has_extras(self):
+        """¿Hay máscaras o capas de ajuste? (los formatos planos no las guardan)"""
+        return any(l.mask is not None or l.adjust for l in self.layers)
+
     def flatten(self):
         self.layers = [Layer("Fondo", self.flattened())]
         self.active = 0
 
     def transform_layer(self, layer, scale_x=1.0, scale_y=1.0, angle=0.0):
         """Escala y gira una capa alrededor de su centro."""
+        mimg = None
+        if layer.mask is not None:
+            mimg = layer.mask
+            layer.mask = None
+            m = Layer("", ops.mask_as_image(mimg), layer.x, layer.y)
+            self.transform_layer(m, scale_x, scale_y, angle)
+            mimg = ops.image_alpha(m.image)
         cx, cy = layer.x + layer.image.width() / 2, layer.y + layer.image.height() / 2
         img = layer.image
         if scale_x != 1 or scale_y != 1:
@@ -487,6 +613,41 @@ class ImageDoc(QObject):
         layer.image = img
         layer.x, layer.y = round(cx - img.width() / 2), round(cy - img.height() / 2)
         layer.text = None
+        if mimg is not None:
+            layer.mask = ops.fit_mask(mimg, img.width(), img.height(), 0)
+
+    def rotate_layer_90(self, layer, angle):
+        """Gira una capa 90, -90 o 180 grados alrededor de su centro (sin pérdida)."""
+        cx, cy = layer.x + layer.image.width() / 2, layer.y + layer.image.height() / 2
+        layer.image = layer.image.transformed(QTransform().rotate(angle))
+        if layer.mask is not None:
+            layer.mask = np.ascontiguousarray(np.rot90(layer.mask, {90: -1, -90: 1, 180: 2}[angle]))
+        layer.x, layer.y = round(cx - layer.image.width() / 2), round(cy - layer.image.height() / 2)
+        layer.text = None
+
+    # ------------------------------------------------------------ máscaras y capas de ajuste
+    def add_mask(self, layer, mode="reveal"):
+        """Añade una máscara: reveal (todo visible), hide (todo oculto) o selection (lo seleccionado)."""
+        h, w = layer.image.height(), layer.image.width()
+        if mode == "selection" and self.selection is not None:
+            layer.mask = ops.mask_region(self.selection, layer.x, layer.y, w, h, 0)
+        else:
+            layer.mask = np.full((h, w), 0 if mode == "hide" else 255, np.uint8)
+        layer.mask_on = True
+
+    def apply_layer_mask(self, layer):
+        if layer.mask is None:
+            return
+        if not layer.adjust and layer.mask_on:
+            layer.image = ops.apply_mask(layer.image, layer.mask)
+            layer.text = None
+        layer.mask = None
+
+    def new_adjust_layer(self, key, vals, name=None):
+        l = Layer(name or ops.ADJUST[key][0], new_image(self.width, self.height), 0, 0,
+                  adjust={"key": key, "vals": copy.deepcopy(vals)})
+        self.add_mask(l, "selection" if self.selection is not None else "reveal")
+        return self.add_layer(l)
 
     def pick_color(self, x, y):
         """Color de la imagen combinada en (x, y)."""

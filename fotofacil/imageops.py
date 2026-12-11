@@ -242,6 +242,58 @@ def auto_levels(a):
     return out
 
 
+def _monotone(points):
+    """LUT de 256 valores que pasa por los puntos (x, y) con una curva suave que no oscila (Fritsch-Carlson)."""
+    pts = sorted({int(round(min(255, max(0, x)))): float(min(255, max(0, y))) for x, y in points}.items())
+    if len(pts) == 1:
+        return np.full(256, pts[0][1], np.float32)
+    xs = np.array([p[0] for p in pts], np.float64)
+    ys = np.array([p[1] for p in pts], np.float64)
+    h = np.diff(xs)
+    d = np.diff(ys) / h
+    m = np.empty(len(xs))
+    m[0], m[-1] = d[0], d[-1]
+    for i in range(1, len(xs) - 1):
+        m[i] = 0.0 if d[i - 1] * d[i] <= 0 else (d[i - 1] + d[i]) / 2
+    for i in range(len(d)):
+        if d[i] == 0:
+            m[i] = m[i + 1] = 0.0
+        else:
+            a, b = m[i] / d[i], m[i + 1] / d[i]
+            s = a * a + b * b
+            if s > 9:
+                t = 3 / np.sqrt(s)
+                m[i], m[i + 1] = t * a * d[i], t * b * d[i]
+    x = np.arange(256, dtype=np.float64)
+    i = np.clip(np.searchsorted(xs, x, side="right") - 1, 0, len(xs) - 2)
+    t = np.clip((x - xs[i]) / h[i], 0, 1)
+    t2, t3 = t * t, t * t * t
+    y = ((2 * t3 - 3 * t2 + 1) * ys[i] + (t3 - 2 * t2 + t) * h[i] * m[i] + (-2 * t3 + 3 * t2) * ys[i + 1]
+         + (t3 - t2) * h[i] * m[i + 1])
+    y = np.where(x < xs[0], ys[0], np.where(x > xs[-1], ys[-1], y))
+    return np.clip(y, 0, 255).astype(np.float32)
+
+
+LINEAR = [[0, 0], [255, 255]]
+
+
+def curves(a, rgb=None, r=None, g=None, b=None):
+    """Curvas: una curva para los tres canales y otra para cada canal (listas de puntos [entrada, salida])."""
+    base = _monotone(rgb or LINEAR)
+    out = a.copy()
+    for c, pts in enumerate((r, g, b)):
+        lut = _monotone(pts or LINEAR)
+        table = lut[np.clip(np.round(base), 0, 255).astype(np.int32)]
+        out[..., c] = np.clip(np.round(table), 0, 255).astype(np.uint8)[a[..., c]]
+    return out
+
+
+def channel_matrix(a, rr=100, rg=0, rb=0, gr=0, gg=100, gb=0, br=0, bg=0, bb=100):
+    """Mezclador de canales (no se usa en el menú todavía)."""
+    m = np.array([[rr, rg, rb], [gr, gg, gb], [br, bg, bb]], np.float32) / 100
+    return _merge(a, _rgb(a) @ m.T)
+
+
 # ================================================================ filtros
 def _premul_f(a):
     f = a.astype(np.float32)
@@ -371,3 +423,185 @@ def alpha_bounds(img):
         return None
     a = to_premul(img)[..., 3]
     return mask_bounds(np.where(a > 0, 255, 0).astype(np.uint8))
+
+
+# ================================================================ máscaras de capa
+def gray_image(mask):
+    """Máscara HxW uint8 → QImage opaca en grises (para pintar en ella con QPainter)."""
+    m = np.ascontiguousarray(mask, dtype=np.uint8)
+    h, w = m.shape
+    arr = np.empty((h, w, 4), np.uint8)
+    arr[..., 0] = arr[..., 1] = arr[..., 2] = m
+    arr[..., 3] = 255
+    return from_premul(arr)
+
+
+def luminance(bgra):
+    """Luminosidad (uint8) de un array BGRA premultiplicado y opaco."""
+    f = bgra[..., 2] * 0.299 + bgra[..., 1] * 0.587 + bgra[..., 0] * 0.114
+    return np.clip(np.round(f), 0, 255).astype(np.uint8)
+
+
+def fit_mask(mask, w, h, fill=255):
+    """Ajusta una máscara a w×h (recorta o rellena por la derecha y por abajo)."""
+    if mask.shape == (h, w):
+        return mask
+    out = np.full((h, w), fill, np.uint8)
+    mh, mw = min(h, mask.shape[0]), min(w, mask.shape[1])
+    out[:mh, :mw] = mask[:mh, :mw]
+    return out
+
+
+def mask_region(mask, x, y, w, h, fill=255):
+    """Trozo w×h de la máscara empezando en (x, y); lo que cae fuera vale `fill`."""
+    out = np.full((h, w), fill, np.uint8)
+    mh, mw = mask.shape
+    x0, y0, x1, y1 = max(0, x), max(0, y), min(mw, x + w), min(mh, y + h)
+    if x1 > x0 and y1 > y0:
+        out[y0 - y:y1 - y, x0 - x:x1 - x] = mask[y0:y1, x0:x1]
+    return out
+
+
+def mask_as_image(mask):
+    """Máscara → QImage blanca cuya transparencia es la máscara (para girarla o escalarla como la capa)."""
+    m = np.ascontiguousarray(mask, dtype=np.uint8)
+    h, w = m.shape
+    arr = np.empty((h, w, 4), np.uint8)
+    arr[..., 0] = arr[..., 1] = arr[..., 2] = m
+    arr[..., 3] = m
+    return from_premul(arr)
+
+
+def image_alpha(img):
+    return np.ascontiguousarray(to_premul(img)[..., 3])
+
+
+def apply_mask(img, mask):
+    """Copia de la imagen con la máscara aplicada a su transparencia."""
+    out = img.copy()
+    from PySide6.QtGui import QPainter
+    p = QPainter(out)
+    p.setCompositionMode(QPainter.CompositionMode_DestinationIn)
+    p.drawImage(0, 0, mask_to_qimage(fit_mask(mask, img.width(), img.height())))
+    p.end()
+    return out
+
+
+# ================================================================ herramientas de retoque
+def heal(base, src, mask, soft):
+    """Pincel corrector: mezcla la textura `src` sobre `base` ajustando el tono a lo que la rodea (Poisson).
+
+    base, src: BGRA premultiplicado del mismo tamaño; mask: uint8 (dónde se pintó); soft: float 0-1 (borde suave
+    del pincel por la opacidad). Devuelve el BGRA resultante.
+    """
+    if not mask.any():
+        return base.copy()
+    pad = 10
+    b3 = cv2.copyMakeBorder(np.ascontiguousarray(base[..., :3]), pad, pad, pad, pad, cv2.BORDER_REFLECT)
+    s3 = cv2.copyMakeBorder(np.ascontiguousarray(src[..., :3]), pad, pad, pad, pad, cv2.BORDER_REFLECT)
+    m = cv2.copyMakeBorder(np.where(mask > 0, 255, 0).astype(np.uint8), pad, pad, pad, pad,
+                           cv2.BORDER_CONSTANT, value=0)
+    x, y, w, h = cv2.boundingRect(m)
+    try:
+        out3 = cv2.seamlessClone(s3, b3, m, (x + w // 2, y + h // 2), cv2.NORMAL_CLONE)
+    except cv2.error:
+        out3 = s3
+    out3 = out3[pad:-pad, pad:-pad].astype(np.float32)
+    res = base.astype(np.float32)
+    healed = np.minimum(out3, res[..., 3:4])          # premultiplicado: el color no puede pasar de la opacidad
+    k = soft[..., None]
+    res[..., :3] = res[..., :3] + (healed - res[..., :3]) * k
+    return np.clip(np.round(res), 0, 255).astype(np.uint8)
+
+
+def spot_heal(base, mask, radius=5):
+    """Corrector puntual: rellena lo pintado con lo que lo rodea (inpaint)."""
+    if not mask.any():
+        return base.copy()
+    m = np.where(mask > 0, 255, 0).astype(np.uint8)
+    m = cv2.dilate(m, np.ones((3, 3), np.uint8))
+    out = base.copy()
+    out[..., :3] = cv2.inpaint(np.ascontiguousarray(base[..., :3]), m, max(1, int(radius)), cv2.INPAINT_TELEA)
+    out[..., :3] = np.minimum(out[..., :3], out[..., 3:4])
+    return out
+
+
+def _tone_weights(lum, rng):
+    """Peso por píxel según la zona tonal elegida (sombras, medios tonos o luces)."""
+    x = lum / 255
+    if rng == "shadows":
+        return np.clip(1 - x * 1.6, 0, 1) ** 1.2
+    if rng == "highlights":
+        return np.clip(x * 1.6 - 0.6, 0, 1) ** 1.2
+    return np.clip(1 - np.abs(x - 0.5) * 2, 0, 1) ** 0.8
+
+
+def tone_effect(a, effect="dodge", rng="midtones"):
+    """Versión «al 100 %» de sobreexponer, subexponer o esponja sobre RGBA; el pincel la mezcla con su fuerza."""
+    rgb = _rgb(a)
+    lum = rgb[..., 0] * 0.299 + rgb[..., 1] * 0.587 + rgb[..., 2] * 0.114
+    if effect in ("sponge", "desaturate"):
+        k = -1.0 if effect == "desaturate" else 0.8
+        mean = lum[..., None]
+        return _merge(a, mean + (rgb - mean) * (1 + k))
+    wgt = _tone_weights(lum, rng)[..., None]
+    if effect == "dodge":
+        out = rgb + (255 - rgb) * 0.6 * wgt
+    else:
+        out = rgb * (1 - 0.6 * wgt)
+    return _merge(a, out)
+
+
+# ================================================================ tabla de ajustes y filtros
+# clave → (título, función, parámetros). Parámetro: (clave, etiqueta, mínimo, máximo, por defecto[, tipo])
+ADJUST = {
+    "brightness": ("Brillo y contraste", brightness_contrast,
+                   [("brightness", "Brillo", -100, 100, 0), ("contrast", "Contraste", -100, 100, 0)]),
+    "levels": ("Niveles", levels,
+               [("black", "Negro", 0, 254, 0), ("white", "Blanco", 1, 255, 255),
+                ("gamma", "Medios tonos", 0.1, 5.0, 1.0, "float")]),
+    "curves": ("Curvas", curves, "curves"),
+    "exposure": ("Exposición", exposure, [("ev", "Exposición (pasos)", -5.0, 5.0, 0.0, "float")]),
+    "hue": ("Tono y saturación", hue_saturation,
+            [("hue", "Tono", -180, 180, 0), ("saturation", "Saturación", -100, 100, 0),
+             ("lightness", "Luminosidad", -100, 100, 0)]),
+    "vibrance": ("Intensidad", vibrance, [("amount", "Intensidad", -100, 100, 30)]),
+    "temperature": ("Temperatura y tinte", temperature,
+                    [("temp", "Temperatura (frío ↔ cálido)", -100, 100, 0),
+                     ("tint", "Tinte (verde ↔ magenta)", -100, 100, 0)]),
+    "grayscale": ("Blanco y negro", grayscale, []),
+    "sepia": ("Sepia", sepia, [("amount", "Intensidad", 0, 100, 100)]),
+    "invert": ("Invertir colores", invert, []),
+    "threshold": ("Umbral", threshold, [("level", "Nivel", 1, 255, 128)]),
+    "posterize": ("Posterizar", posterize, [("n", "Niveles por canal", 2, 32, 4)]),
+    "auto": ("Corrección automática", auto_levels, []),
+    "blur": ("Desenfoque gaussiano", gaussian_blur, [("radius", "Radio (px)", 0.1, 200.0, 4.0, "float")]),
+    "motion": ("Desenfoque de movimiento", motion_blur,
+               [("distance", "Distancia (px)", 1, 300, 20), ("angle", "Ángulo (°)", -180, 180, 0)]),
+    "sharpen": ("Enfocar", sharpen,
+                [("amount", "Cantidad (%)", 1, 500, 80), ("radius", "Radio (px)", 0.3, 20.0, 1.5, "float")]),
+    "noise": ("Añadir ruido", add_noise,
+              [("amount", "Cantidad", 1, 100, 10), ("mono", "Monocromático", 0, 1, True, "bool")]),
+    "denoise": ("Reducir ruido", denoise, [("strength", "Intensidad", 1, 20, 5)]),
+    "median": ("Mediana", median, [("size", "Radio", 3, 31, 3)]),
+    "pixelate": ("Pixelar", pixelate, [("size", "Tamaño de celda (px)", 2, 200, 12)]),
+    "vignette": ("Viñeta", vignette,
+                 [("amount", "Intensidad", 0, 100, 50), ("size", "Centro libre (%)", 0, 100, 60)]),
+    "emboss": ("Relieve", emboss, [("strength", "Intensidad", 0.2, 5.0, 1.0, "float")]),
+    "edges": ("Bordes (dibujo)", edges, []),
+}
+
+# los que pueden ser capa de ajuste (solo dependen de cada píxel, no de los vecinos)
+ADJUST_LAYER_KEYS = ["brightness", "levels", "curves", "exposure", "hue", "vibrance", "temperature",
+                     "grayscale", "sepia", "invert", "threshold", "posterize"]
+
+
+def default_values(key):
+    params = ADJUST[key][2]
+    if params == "curves":
+        return {"rgb": LINEAR, "r": LINEAR, "g": LINEAR, "b": LINEAR}
+    return {p[0]: p[4] for p in params}
+
+
+def run_adjust(key, rgba, vals):
+    return ADJUST[key][1](rgba, **vals)

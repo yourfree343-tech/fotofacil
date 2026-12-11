@@ -6,6 +6,7 @@
 - PNG, JPG, WebP, BMP, TIFF, GIF, ICO: con Qt (y Pillow si Qt no puede).
 """
 import io
+import json
 import os
 import struct
 import xml.etree.ElementTree as ET
@@ -16,7 +17,7 @@ from PySide6.QtCore import QBuffer, QByteArray, QIODevice, Qt
 from PySide6.QtGui import QImage, QImageReader, QImageWriter
 
 from . import imageops as ops
-from .document import ORA_KEY, ORA_TO_MODE, PSD_KEY, PSD_TO_MODE, ImageDoc, Layer
+from .document import ORA_KEY, ORA_TO_MODE, PSD_KEY, PSD_TO_MODE, ImageDoc, Layer, new_image
 
 PREMUL = QImage.Format_ARGB32_Premultiplied
 LAYERED = {".psd", ".ora"}
@@ -122,10 +123,26 @@ def write_ora(doc):
         stack = ET.SubElement(root, "stack")
         for i, l in reversed(list(enumerate(doc.layers))):     # en stack.xml la primera es la de arriba
             src = f"data/capa{i}.png"
-            z.writestr(src, png_bytes(l.image))
-            ET.SubElement(stack, "layer", name=l.name, src=src, x=str(l.x), y=str(l.y),
+            extra = {}
+            if l.adjust:
+                # otras aplicaciones ven una capa vacía; FotoFácil recupera el ajuste
+                z.writestr(src, png_bytes(new_image(1, 1)))
+                extra["fotofacil-adjust"] = json.dumps(l.adjust)
+            elif l.mask is not None:
+                # otras aplicaciones ven la capa ya recortada por la máscara; FotoFácil, la capa y su máscara
+                z.writestr(src, png_bytes(ops.apply_mask(l.image, l.mask) if l.mask_on else l.image))
+                z.writestr(f"data/capa{i}-original.png", png_bytes(l.image))
+                extra["fotofacil-src"] = f"data/capa{i}-original.png"
+            else:
+                z.writestr(src, png_bytes(l.image))
+            if l.mask is not None:
+                z.writestr(f"data/capa{i}-mascara.png", png_bytes(ops.gray_image(l.mask)))
+                extra["fotofacil-mask"] = f"data/capa{i}-mascara.png"
+                extra["fotofacil-mask-on"] = "1" if l.mask_on else "0"
+            ET.SubElement(stack, "layer", name=l.name, src=src, x=str(l.x if not l.adjust else 0),
+                          y=str(l.y if not l.adjust else 0),
                           opacity=f"{l.opacity:.3f}", visibility="visible" if l.visible else "hidden",
-                          **{"composite-op": ORA_KEY.get(l.blend, "svg:src-over")})
+                          **{"composite-op": ORA_KEY.get(l.blend, "svg:src-over")}, **extra)
         z.writestr("stack.xml", ET.tostring(root, encoding="utf-8", xml_declaration=True))
         flat = doc.flattened()
         z.writestr("mergedimage.png", png_bytes(flat))
@@ -151,10 +168,30 @@ def read_ora(data, name):
             if el.tag == "stack":
                 walk(el, x, y, not vis)
             elif el.tag == "layer" and el.get("src"):
-                img = _read_flat(z.read(el.get("src")))
+                adjust = mask = None
+                src = el.get("fotofacil-src") or el.get("src")
+                if el.get("fotofacil-adjust"):
+                    try:
+                        adjust = json.loads(el.get("fotofacil-adjust"))
+                        assert adjust["key"] in ops.ADJUST
+                    except Exception:
+                        adjust = None
+                if adjust:
+                    img, x, y = new_image(w, h), 0, 0
+                else:
+                    img = _read_flat(z.read(src))
+                if el.get("fotofacil-mask"):
+                    try:
+                        mask = ops.fit_mask(ops.to_premul(_read_flat(z.read(el.get("fotofacil-mask"))))[..., 0].copy(),
+                                            img.width(), img.height())
+                    except Exception:
+                        mask = None
+                if adjust and mask is None:
+                    mask = np.full((h, w), 255, np.uint8)
                 layers.append(Layer(el.get("name") or "Capa", img, x, y, vis,
                                     float(el.get("opacity", 1)),
-                                    ORA_TO_MODE.get(el.get("composite-op", "svg:src-over"), "normal")))
+                                    ORA_TO_MODE.get(el.get("composite-op", "svg:src-over"), "normal"),
+                                    mask=mask, mask_on=el.get("fotofacil-mask-on", "1") != "0", adjust=adjust))
     walk(root.find("stack"))
     if layers:
         doc.layers = list(reversed(layers))
@@ -184,19 +221,36 @@ def write_psd(doc):
         raise ValueError("Photoshop no admite imágenes de más de 30 000 píxeles de lado.")
     records, chans = [], []
     for l in doc.layers:                       # en el PSD la primera capa es la de abajo
-        a = ops.to_rgba(l.image)
-        h, w = a.shape[:2]
-        top, left = l.y, l.x
-        planes = [a[..., 3], a[..., 0], a[..., 1], a[..., 2]]
-        rec = struct.pack(">iiiiH", top, left, top + h, left + w, 4)
-        for cid in (-1, 0, 1, 2):
-            rec += struct.pack(">hI", cid, 2 + w * h)
+        if l.adjust:
+            # capa vacía + bloque propio con el ajuste (Photoshop no lo entiende y la deja vacía)
+            planes, h, w, top, left = [b"", b"", b"", b""], 0, 0, 0, 0
+        else:
+            a = ops.to_rgba(l.image)
+            h, w = a.shape[:2]
+            top, left = l.y, l.x
+            planes = [np.ascontiguousarray(a[..., c]).tobytes() for c in (3, 0, 1, 2)]
+        cids = [-1, 0, 1, 2]
+        mask_data = struct.pack(">I", 0)
+        if l.mask is not None:
+            mh, mw = l.mask.shape
+            mt, ml = (0, 0) if l.adjust else (top, left)
+            mask_data = struct.pack(">IiiiiBBH", 20, mt, ml, mt + mh, ml + mw, 255,
+                                    0x02 if not l.mask_on else 0, 0)
+            planes.append(np.ascontiguousarray(l.mask).tobytes())
+            cids.append(-2)
+        rec = struct.pack(">iiiiH", top, left, top + h, left + w, len(cids))
+        for cid, pl in zip(cids, planes):
+            rec += struct.pack(">hI", cid, 2 + len(pl))
         flags = 0x08 | (0x02 if not l.visible else 0)
         rec += b"8BIM" + PSD_KEY.get(l.blend, "norm").encode() + struct.pack(">BBBB", round(l.opacity * 255), 0, flags, 0)
-        extra = struct.pack(">I", 0) + struct.pack(">I", 0) + _pascal(l.name) + _luni(l.name)
+        extra = mask_data + struct.pack(">I", 0) + _pascal(l.name) + _luni(l.name)
+        if l.adjust:
+            js = json.dumps(l.adjust).encode("utf-8")
+            js += b" " * (-len(js) % 4)
+            extra += b"8BIMFFaj" + struct.pack(">I", len(js)) + js
         rec += struct.pack(">I", len(extra)) + extra
         records.append(rec)
-        chans.append(b"".join(struct.pack(">H", 0) + np.ascontiguousarray(pl).tobytes() for pl in planes))
+        chans.append(b"".join(struct.pack(">H", 0) + pl for pl in planes))
     layer_info = struct.pack(">h", -len(doc.layers)) + b"".join(records) + b"".join(chans)
     layer_info += b"\0" * (len(layer_info) % 2)
     lmi = struct.pack(">I", len(layer_info)) + layer_info + struct.pack(">I", 0)
@@ -258,6 +312,8 @@ def _psd_layers(data):
         p = o
         mask_len = struct.unpack_from(">I", data, p)[0]
         mask_rect = struct.unpack_from(">iiii", data, p + 4) if mask_len >= 16 else (0, 0, 0, 0)
+        mask_default = data[p + 20] if mask_len >= 18 else 255
+        mask_flags = data[p + 21] if mask_len >= 18 else 0
         p += 4 + mask_len
         p += 4 + struct.unpack_from(">I", data, p)[0]   # rangos de fusión
         n = data[p]
@@ -265,6 +321,7 @@ def _psd_layers(data):
         p += 1 + n
         p += -(1 + n) % 4
         divider = 0
+        adjust = None
         while p + 12 <= end:
             sig2, k2, ln = struct.unpack_from(">4s4sI", data, p)
             p += 12
@@ -275,11 +332,19 @@ def _psd_layers(data):
                 name = data[p + 4:p + 4 + nc * 2].decode("utf-16-be", "replace").rstrip("\0")
             elif k2 in (b"lsct", b"lsdk"):
                 divider = struct.unpack_from(">I", data, p)[0]
+            elif k2 == b"FFaj":
+                try:
+                    adjust = json.loads(data[p:p + ln].decode("utf-8"))
+                    if adjust.get("key") not in ops.ADJUST:
+                        adjust = None
+                except Exception:
+                    adjust = None
             p += ln
         o = end
         recs.append(dict(name=name, opacity=opacity / 255, blend=PSD_TO_MODE.get(key.decode("latin-1"), "normal"),
                          visible=not (flags & 0x02), rect=(left, top, right - left, bottom - top),
-                         divider=divider, chans=chans, mask_rect=mask_rect))
+                         divider=divider, chans=chans, mask_rect=mask_rect, mask_default=mask_default,
+                         mask_off=bool(mask_flags & 0x02), adjust=adjust))
     # datos de los canales, en el mismo orden
     for r in recs:
         x, y, w, h = r["rect"]
@@ -288,7 +353,15 @@ def _psd_layers(data):
             comp = struct.unpack_from(">H", data, o)[0]
             body = data[o + 2:o + ln]
             o += ln
-            if cid == -2 or w <= 0 or h <= 0 or ln <= 2:
+            if cid == -2:
+                mt, ml, mb, mr = r["mask_rect"]
+                if mb > mt and mr > ml and ln > 2:
+                    try:
+                        r["mask"] = _decode_channel(body, comp, mr - ml, mb - mt)
+                    except Exception:
+                        pass
+                continue
+            if w <= 0 or h <= 0 or ln <= 2:
                 continue
             try:
                 planes[cid] = _decode_channel(body, comp, w, h)
@@ -335,11 +408,24 @@ def read_psd(data, name):
             if groups:
                 groups.pop()
             continue
-        if "rgba" not in rec:
+        if rec.get("adjust"):
+            x, y, w, h = 0, 0, W, H
+            img = new_image(W, H)
+        elif "rgba" in rec:
+            x, y, w, h = rec["rect"]
+            img = ops.from_rgba(rec["rgba"])
+        else:
             continue
-        x, y, w, h = rec["rect"]
-        layers.insert(0, Layer(rec["name"] or "Capa", ops.from_rgba(rec["rgba"]), x, y,
-                               rec["visible"] and all(groups), rec["opacity"], rec["blend"]))
+        mask = None
+        if "mask" in rec:
+            mt, ml, _mb, _mr = rec["mask_rect"]
+            full = np.full((h, w), rec["mask_default"], np.uint8)
+            mask = ops.mask_region(rec["mask"], x - ml, y - mt, w, h, rec["mask_default"])
+            mask = mask if mask.shape == full.shape else full
+        elif rec.get("adjust"):
+            mask = np.full((H, W), 255, np.uint8)
+        layers.insert(0, Layer(rec["name"] or "Capa", img, x, y, rec["visible"] and all(groups), rec["opacity"],
+                               rec["blend"], mask=mask, mask_on=not rec["mask_off"], adjust=rec.get("adjust")))
     if not layers and im is not None:
         im.seek(0)
         layers = [Layer("Fondo", ops.from_rgba(np.asarray(im.convert("RGBA"))))]

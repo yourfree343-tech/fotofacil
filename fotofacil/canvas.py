@@ -9,7 +9,7 @@ import math
 import numpy as np
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (QBrush, QColor, QImage, QLinearGradient, QPainter, QPainterPath, QPen,
-                           QPixmap, QPolygonF, QRadialGradient, QTransform)
+                           QPixmap, QPolygonF, QRadialGradient, QTransform, qGray)
 from PySide6.QtWidgets import QWidget
 
 from . import imageops as ops
@@ -18,13 +18,17 @@ from .document import new_image
 PREMUL = QImage.Format_ARGB32_Premultiplied
 ZOOM_STEPS = [0.02, 0.03, 0.05, 0.0667, 0.0833, 0.125, 0.1667, 0.25, 0.3333, 0.5, 0.6667, 1, 1.5, 2, 3, 4, 5,
               6, 8, 12, 16, 24, 32]
-PAINT_TOOLS = {"brush", "eraser", "clone"}
+PAINT_TOOLS = {"brush", "eraser", "clone", "heal", "spot", "tone", "focus"}
+CLONE_TOOLS = {"clone", "heal"}           # necesitan un origen (Alt + clic)
+MASK_TOOLS = {"brush", "eraser"}          # los que también pintan en una máscara
 COLOR_PICK_TOOLS = {"brush", "bucket", "gradient", "shape", "text"}
 
 TOOL_NAMES = {
     "move": "Mover", "marquee": "Selección rectangular", "ellipse_sel": "Selección elíptica", "lasso": "Lazo",
     "wand": "Varita mágica", "crop": "Recortar", "eyedropper": "Cuentagotas", "brush": "Pincel",
-    "eraser": "Borrador", "clone": "Tampón de clonar", "bucket": "Bote de pintura", "gradient": "Degradado",
+    "eraser": "Borrador", "clone": "Tampón de clonar", "heal": "Pincel corrector", "spot": "Corrector puntual",
+    "tone": "Sobreexponer y subexponer", "focus": "Desenfocar, enfocar y dedo",
+    "bucket": "Bote de pintura", "gradient": "Degradado",
     "shape": "Formas", "text": "Texto", "hand": "Mano", "zoom": "Zoom",
 }
 
@@ -304,7 +308,7 @@ class Canvas(QWidget):
                 p.setPen(QPen(QColor(0, 0, 0, 180), 1))
                 p.drawLine(c - QPointF(6, 0), c + QPointF(6, 0))
                 p.drawLine(c - QPointF(0, 6), c + QPointF(0, 6))
-        if self.tool == "clone" and self.clone_src is not None:
+        if self.tool in CLONE_TOOLS and self.clone_src is not None:
             src = self.clone_src
             if self.clone_delta is not None and self._mouse is not None:
                 src = self.to_img(self._mouse) - self.clone_delta
@@ -399,13 +403,13 @@ class Canvas(QWidget):
             self._pick(ip, alt)
             self._drag = dict(kind="pick", secondary=alt)
         elif t in PAINT_TOOLS:
-            if t == "clone" and alt:
+            if t in CLONE_TOOLS and alt:
                 self.clone_src = ip
                 self.clone_delta = None
                 self.message.emit("Origen del tampón elegido. Ahora pinta donde quieras copiarlo.")
                 self.update()
                 return
-            if t == "clone" and self.clone_src is None:
+            if t in CLONE_TOOLS and self.clone_src is None:
                 self.message.emit("Primero elige el origen: Alt + clic en la zona que quieres copiar.")
                 return
             self._begin_stroke(ip, line=shift and self._last_paint is not None)
@@ -438,7 +442,7 @@ class Canvas(QWidget):
         self.cursorInfo.emit(info)
         d = self._drag
         if d is None:
-            if self.tool in PAINT_TOOLS or self.tool == "clone":
+            if self.tool in PAINT_TOOLS:
                 self.update()
             if self.tool == "crop" and self.crop_rect is not None:
                 self._crop_cursor(pos)
@@ -581,6 +585,9 @@ class Canvas(QWidget):
         if not layer.visible:
             self.message.emit("La capa está oculta: muéstrala para poder pintar en ella.")
             return None
+        if layer.adjust and not self.doc.painting_mask():
+            self.message.emit("Una capa de ajuste no tiene píxeles: pinta en su máscara.")
+            return None
         return layer
 
     def _pick(self, ip, secondary):
@@ -614,9 +621,13 @@ class Canvas(QWidget):
         if layer is None:
             return False
         self.doc.ensure_covers_canvas(layer)
-        self._drag = dict(kind="overlay", layer=layer, base=layer.image, live=layer.image.copy(),
+        on_mask = self.doc.painting_mask()
+        base = ops.gray_image(layer.mask) if on_mask else layer.image
+        self._drag = dict(kind="overlay", layer=layer, base=base, live=base.copy(),
                           stroke=new_image(self.doc.width, self.doc.height),
-                          sel=self.doc.selection_for_layer(layer), bbox=QRect())
+                          sel=self.doc.selection_for_layer(layer), bbox=QRect(), mask_mode=on_mask)
+        if on_mask:
+            self._drag["mask_arr"] = layer.mask.copy()
         return True
 
     def _update_live(self, r, mode=QPainter.CompositionMode_SourceOver, opacity=1.0):
@@ -625,6 +636,12 @@ class Canvas(QWidget):
         if r.isEmpty():
             return
         layer = d["layer"]
+        if d.get("smudge"):
+            self.doc.set_live(self.doc.active, d["live"], r)
+            return
+        if d.get("effect") is not None:
+            self._update_effect(r)
+            return
         lr = r.translated(-layer.x, -layer.y)
         p = QPainter(d["live"])
         p.setCompositionMode(QPainter.CompositionMode_Source)
@@ -639,27 +656,128 @@ class Canvas(QWidget):
         p.setCompositionMode(mode)
         p.drawImage(lr.topLeft(), tmp)
         p.end()
-        self.doc.set_live(self.doc.active, d["live"], r)
+        if d.get("mask_mode"):
+            reg = ops.to_premul(d["live"].copy(lr))
+            d["mask_arr"][lr.y():lr.y() + lr.height(), lr.x():lr.x() + lr.width()] = ops.luminance(reg)
+            self.doc.set_live_mask(self.doc.active, d["mask_arr"], r)
+        else:
+            self.doc.set_live(self.doc.active, d["live"], r)
+
+    def _stroke_alpha(self, lr, d=None):
+        """Fuerza del trazo (0-1) en un trozo de la capa, recortada por la selección."""
+        d = d or self._drag
+        layer = d["layer"]
+        a = ops.to_premul(d["stroke"].copy(lr.translated(layer.x, layer.y)))[..., 3].astype(np.float32) / 255
+        if d["sel"] is not None:
+            a *= ops.to_gray(d["sel"].copy(lr)).astype(np.float32) / 255
+        return a
+
+    def _update_effect(self, r):
+        """Pinceles de efecto (sobreexponer, subexponer, esponja, desenfocar, enfocar): mezclan la capa original
+        con su versión con el efecto, usando el trazo como máscara."""
+        d = self._drag
+        layer = d["layer"]
+        base = d["base"]
+        lr = r.translated(-layer.x, -layer.y).intersected(base.rect())
+        if lr.isEmpty():
+            return
+        pad = d.get("pad", 0)
+        pr = lr.adjusted(-pad, -pad, pad, pad).intersected(base.rect())
+        eff = d["effect"](ops.to_rgba(base.copy(pr)))
+        ox, oy = lr.x() - pr.x(), lr.y() - pr.y()
+        eff = eff[oy:oy + lr.height(), ox:ox + lr.width()]
+        before = ops.to_premul(base.copy(lr)).astype(np.float32)
+        after = ops.to_premul(ops.from_rgba(eff)).astype(np.float32)
+        k = self._stroke_alpha(lr) * d["strength"]
+        out = before + (after - before) * k[..., None]
+        p = QPainter(d["live"])
+        p.setCompositionMode(QPainter.CompositionMode_Source)
+        p.drawImage(lr.topLeft(), ops.from_premul(np.clip(np.round(out), 0, 255)))
+        p.end()
+        self.doc.set_live(self.doc.active, d["live"], lr.translated(layer.x, layer.y))
+
+    def _finish_heal(self, d):
+        """Al soltar el pincel corrector o el corrector puntual: calcula el resultado final en la zona pintada."""
+        layer = d["layer"]
+        base = d["base"]
+        r = d["bbox"].adjusted(-2, -2, 2, 2).intersected(self.doc.canvas_rect())
+        lr = r.translated(-layer.x, -layer.y).intersected(base.rect())
+        if lr.isEmpty():
+            return base
+        before = ops.to_premul(base.copy(lr))
+        a = self._stroke_alpha(lr, d)
+        o = self.opts[d["tool"]]
+        if d["tool"] == "heal":
+            dx, dy = round(self.clone_delta.x()), round(self.clone_delta.y())
+            tex = ops.to_premul(d["clone_base"].copy(lr.translated(-dx, -dy)))
+            out = ops.heal(before, tex, (a > 0.05).astype(np.uint8) * 255, a * o["opacity"] / 100)
+        else:
+            fixed = ops.spot_heal(before, (a > 0.1).astype(np.uint8) * 255, max(3, o["size"] // 6))
+            k = (a * o["opacity"] / 100)[..., None]
+            out = np.clip(np.round(before + (fixed.astype(np.float32) - before) * k), 0, 255).astype(np.uint8)
+        img = base.copy()
+        p = QPainter(img)
+        p.setCompositionMode(QPainter.CompositionMode_Source)
+        p.drawImage(lr.topLeft(), ops.from_premul(out))
+        p.end()
+        return img
 
     def _commit_overlay(self, label, d):
         if d.get("bbox") is not None and d["kind"] == "stroke":
             self._last_paint = d["last"]
         layer = d["layer"]
-        layer.image = d["live"]
-        layer.text = None
+        if d.get("mask_mode"):
+            layer.mask = d["mask_arr"]
+            label += " en la máscara"
+        else:
+            layer.image = self._finish_heal(d) if d.get("tool") in ("heal", "spot") else d["live"]
+            layer.text = None
         self.doc.commit(label)
 
     def _begin_stroke(self, ip, line=False):
         if not self._begin_overlay():
             return
         d = self._drag
-        d.update(kind="stroke", tool=self.tool, last=ip, residue=0.0)
-        o = self.opts[self.tool]
-        fg = self.colors()[0]
-        d["tip"] = brush_tip(o["size"], o["hardness"], fg if self.tool == "brush" else QColor(0, 0, 0))
-        d["mode"] = QPainter.CompositionMode_DestinationOut if self.tool == "eraser" else QPainter.CompositionMode_SourceOver
-        d["opacity"] = o["opacity"] / 100
-        if self.tool == "clone":
+        t = self.tool
+        if d["mask_mode"] and t not in MASK_TOOLS:
+            self._drag = None
+            self.message.emit(f"{TOOL_NAMES[t]} no trabaja en la máscara: en ella pinta con el pincel (oculta con "
+                              "negro y muestra con blanco) o con el borrador.")
+            return
+        d.update(kind="stroke", tool=t, last=ip, residue=0.0)
+        o = self.opts[t]
+        fg, bg = self.colors()
+        sharp = QPainter.CompositionMode_SourceOver
+        if d["mask_mode"]:
+            g = qGray(fg.rgb()) if t == "brush" else qGray(bg.rgb())
+            d["tip"] = brush_tip(o["size"], o["hardness"], QColor(g, g, g))
+            d["mode"] = sharp
+        else:
+            color = fg if t == "brush" else QColor(255, 255, 255) if t in ("tone", "focus") else QColor(0, 0, 0)
+            d["tip"] = brush_tip(o["size"], o["hardness"], color)
+            d["mode"] = QPainter.CompositionMode_DestinationOut if t == "eraser" else sharp
+        d["opacity"] = o.get("opacity", 100) / 100
+        if t == "spot":
+            d["opacity"] = 0.45            # mientras se pinta, la zona se ve oscurecida
+        if t == "tone":
+            eff, rng = o["effect"], o["range"]
+            d["effect"] = lambda a, eff=eff, rng=rng: ops.tone_effect(a, eff, rng)
+            d["strength"] = o["exposure"] / 100
+        elif t == "focus":
+            if o["effect"] == "smudge":
+                d["smudge"] = True
+                d["carry"] = None
+                d["strength"] = o["strength"] / 100
+            else:
+                rad = max(1.5, o["size"] / 10)
+                if o["effect"] == "blur":
+                    d["effect"] = lambda a, rad=rad: ops.gaussian_blur(a, rad)
+                    d["pad"] = int(rad * 3) + 2
+                else:
+                    d["effect"] = lambda a: ops.sharpen(a, 160, 1.2)
+                    d["pad"] = 6
+                d["strength"] = o["strength"] / 100
+        if t in CLONE_TOOLS:
             if self.clone_delta is None:
                 self.clone_delta = ip - self.clone_src
             d["clone_base"] = d["base"]
@@ -670,13 +788,43 @@ class Canvas(QWidget):
             self._stamp(ip)
             self._update_live(d["dirty"], d["mode"], d["opacity"])
 
+    def _smudge(self, ip):
+        """Dedo: arrastra el color de la pasada anterior y lo mezcla con lo que hay debajo."""
+        d = self._drag
+        tip = d["tip"]
+        layer = d["layer"]
+        x, y = round(ip.x() - tip.width() / 2), round(ip.y() - tip.height() / 2)
+        lr = QRect(x - layer.x, y - layer.y, tip.width(), tip.height())
+        d["dirty"] = QRect()
+        if not d["live"].rect().contains(lr):
+            d["carry"] = None
+            return
+        cur = ops.to_premul(d["live"].copy(lr)).astype(np.float32)
+        if d["carry"] is None:
+            d["carry"] = cur
+            return
+        a = ops.to_premul(tip)[..., 3].astype(np.float32) / 255 * d["strength"]
+        if d["sel"] is not None:
+            a *= ops.to_gray(d["sel"].copy(lr)).astype(np.float32) / 255
+        new = cur + (d["carry"] - cur) * a[..., None]
+        p = QPainter(d["live"])
+        p.setCompositionMode(QPainter.CompositionMode_Source)
+        p.drawImage(lr.topLeft(), ops.from_premul(np.clip(np.round(new), 0, 255)))
+        p.end()
+        d["carry"] = new
+        d["dirty"] = QRect(x, y, tip.width(), tip.height())
+        d["bbox"] = d["bbox"].united(d["dirty"])
+
     def _stamp(self, ip):
         d = self._drag
+        if d.get("smudge"):
+            self._smudge(ip)
+            return
         tip = d["tip"]
         x, y = ip.x() - tip.width() / 2, ip.y() - tip.height() / 2
         r = QRect(math.floor(x), math.floor(y), tip.width() + 1, tip.height() + 1)
         p = QPainter(d["stroke"])
-        if d["tool"] == "clone":
+        if d["tool"] in CLONE_TOOLS:
             layer = d["layer"]
             src = QRectF(x, y, tip.width(), tip.height()).translated(-self.clone_delta)
             piece = QImage(tip.size(), PREMUL)
@@ -882,6 +1030,9 @@ class Canvas(QWidget):
             return
         layer = self._layer_ready()
         if layer is None:
+            return
+        if self.doc.painting_mask():
+            self.message.emit("El bote de pintura no trabaja en la máscara: usa el pincel o el degradado.")
             return
         o = self.opts["bucket"]
         rgba = self._layer_rgba_canvas(o["sample_all"])

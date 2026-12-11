@@ -219,9 +219,11 @@ class AdjustDialog(QDialog):
     """Parámetros con deslizadores; cada cambio pide una vista previa (con un pequeño retardo)."""
     preview = Signal(dict)
 
-    def __init__(self, parent, title, params, note=None):
+    def __init__(self, parent, title, params, note=None, values=None):
         super().__init__(parent)
         self.setWindowTitle(title)
+        if values:
+            params = [tuple(p[:4]) + (values.get(p[0], p[4]),) + tuple(p[5:]) for p in params]
         self.setMinimumWidth(420)
         lay = QVBoxLayout(self)
         f = QFormLayout()
@@ -314,6 +316,252 @@ class AdjustDialog(QDialog):
         for k, (c, kind, _) in self.controls.items():
             out[k] = c.isChecked() if kind == "bool" else c.currentData() if kind == "choice" else c.value()
         return out
+
+
+# ================================================================ curvas
+CURVE_PRESETS = [
+    ("Personalizado", None),
+    ("Lineal (sin cambios)", [[0, 0], [255, 255]]),
+    ("Más contraste (S suave)", [[0, 0], [64, 52], [192, 205], [255, 255]]),
+    ("Contraste fuerte", [[0, 0], [64, 38], [192, 220], [255, 255]]),
+    ("Aclarar", [[0, 0], [128, 160], [255, 255]]),
+    ("Oscurecer", [[0, 0], [128, 98], [255, 255]]),
+    ("Aclarar sombras", [[0, 0], [48, 76], [128, 140], [255, 255]]),
+    ("Negativo", [[0, 255], [255, 0]]),
+]
+CHANNELS = [("rgb", "RGB"), ("r", "Rojo"), ("g", "Verde"), ("b", "Azul")]
+CHANNEL_COLOR = {"rgb": None, "r": "#e5484d", "g": "#30a46c", "b": "#3e63dd"}
+
+
+class CurveEditor(QWidget):
+    """Gráfico de la curva: clic para añadir un punto, arrastrar para moverlo, doble clic o sacarlo fuera para
+    quitarlo."""
+    changed = Signal()
+    hover = Signal(str)
+    M = 10
+
+    def __init__(self, rgba=None):
+        super().__init__()
+        self.setMinimumSize(300, 300)
+        self.setMouseTracking(True)
+        self.curves = {k: [[0, 0], [255, 255]] for k, _ in CHANNELS}
+        self.channel = "rgb"
+        self.drag = None
+        self.hist = {}
+        if rgba is not None and rgba.size:
+            import numpy as np
+            vis = rgba[..., 3] > 0
+            if vis.sum() > 0:
+                px = rgba[vis]
+                lum = (px[:, 0] * 0.299 + px[:, 1] * 0.587 + px[:, 2] * 0.114).astype(np.uint8)
+                for k, arr in (("rgb", lum), ("r", px[:, 0]), ("g", px[:, 1]), ("b", px[:, 2])):
+                    h = np.bincount(arr, minlength=256).astype(float)
+                    top = np.percentile(h[h > 0], 98) if (h > 0).any() else 1
+                    self.hist[k] = np.minimum(h / max(top, 1), 1.0)
+
+    def points(self):
+        return self.curves[self.channel]
+
+    def _box(self):
+        m = self.M
+        side = min(self.width(), self.height()) - 2 * m
+        return QRectF(m, m, side, side)
+
+    def to_screen(self, x, y):
+        b = self._box()
+        return QPointF(b.left() + x / 255 * b.width(), b.bottom() - y / 255 * b.height())
+
+    def to_value(self, pos):
+        b = self._box()
+        return (pos.x() - b.left()) / b.width() * 255, (b.bottom() - pos.y()) / b.height() * 255
+
+    def paintEvent(self, e):
+        from . import imageops as ops
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        b = self._box()
+        pal = self.palette()
+        p.fillRect(b, pal.color(pal.ColorRole.Base))
+        h = self.hist.get(self.channel)
+        if h is not None:
+            col = QColor(CHANNEL_COLOR[self.channel] or pal.color(pal.ColorRole.Mid).name())
+            col.setAlpha(70)
+            path = QPainterPath(QPointF(b.left(), b.bottom()))
+            for i, v in enumerate(h):
+                path.lineTo(b.left() + i / 255 * b.width(), b.bottom() - v * b.height() * 0.9)
+            path.lineTo(b.right(), b.bottom())
+            path.closeSubpath()
+            p.fillPath(path, col)
+        grid = QColor(pal.color(pal.ColorRole.Mid))
+        grid.setAlpha(110)
+        p.setPen(QPen(grid, 1))
+        for i in range(1, 4):
+            x = b.left() + b.width() * i / 4
+            y = b.top() + b.height() * i / 4
+            p.drawLine(QPointF(x, b.top()), QPointF(x, b.bottom()))
+            p.drawLine(QPointF(b.left(), y), QPointF(b.right(), y))
+        p.drawLine(b.bottomLeft(), b.topRight())
+        p.setPen(QPen(grid, 1))
+        p.setBrush(Qt.NoBrush)
+        p.drawRect(b)
+        lut = ops._monotone(self.points())
+        path = QPainterPath(self.to_screen(0, float(lut[0])))
+        for i in range(1, 256):
+            path.lineTo(self.to_screen(i, float(lut[i])))
+        p.setPen(QPen(QColor(CHANNEL_COLOR[self.channel] or pal.color(pal.ColorRole.Text).name()), 2))
+        p.drawPath(path)
+        p.setPen(QPen(pal.color(pal.ColorRole.Text), 1.2))
+        for i, (x, y) in enumerate(self.points()):
+            c = self.to_screen(x, y)
+            p.setBrush(pal.color(pal.ColorRole.Text) if self.drag == i else pal.color(pal.ColorRole.Base))
+            p.drawRect(QRectF(c.x() - 4, c.y() - 4, 8, 8))
+        p.end()
+
+    def _hit(self, pos):
+        for i, (x, y) in enumerate(self.points()):
+            c = self.to_screen(x, y)
+            if abs(c.x() - pos.x()) <= 7 and abs(c.y() - pos.y()) <= 7:
+                return i
+        return None
+
+    def mousePressEvent(self, e):
+        if e.button() != Qt.LeftButton:
+            return
+        pos = e.position()
+        i = self._hit(pos)
+        if i is None:
+            x, y = self.to_value(pos)
+            if not (0 <= x <= 255):
+                return
+            pts = self.points()
+            x = int(round(x))
+            if any(abs(px - x) < 4 for px, _ in pts):
+                return
+            pts.append([x, int(round(min(255, max(0, y))))])
+            pts.sort(key=lambda q: q[0])
+            i = next(k for k, q in enumerate(pts) if q[0] == x)
+            self.changed.emit()
+        self.drag = i
+        self.update()
+
+    def mouseMoveEvent(self, e):
+        x, y = self.to_value(e.position())
+        if self.drag is None:
+            if 0 <= x <= 255 and 0 <= y <= 255:
+                from . import imageops as ops
+                xi = int(round(x))
+                self.hover.emit(f"Entrada: {xi}   Salida: {int(round(ops._monotone(self.points())[xi]))}")
+            return
+        pts = self.points()
+        i = self.drag
+        lo = pts[i - 1][0] + 1 if i > 0 else 0
+        hi = pts[i + 1][0] - 1 if i < len(pts) - 1 else 255
+        pts[i] = [int(round(min(hi, max(lo, x)))), int(round(min(255, max(0, y))))]
+        self._out = (y < -25 or y > 280) and 0 < i < len(pts) - 1
+        self.hover.emit(f"Entrada: {pts[i][0]}   Salida: {pts[i][1]}" + ("   (suelta para quitarlo)" if self._out else ""))
+        self.update()
+        self.changed.emit()
+
+    def mouseReleaseEvent(self, e):
+        if self.drag is not None and getattr(self, "_out", False):
+            del self.points()[self.drag]
+            self.changed.emit()
+        self.drag = None
+        self._out = False
+        self.update()
+
+    def mouseDoubleClickEvent(self, e):
+        i = self._hit(e.position())
+        pts = self.points()
+        if i is not None and 0 < i < len(pts) - 1:
+            del pts[i]
+            self.drag = None
+            self.update()
+            self.changed.emit()
+
+
+class CurvesDialog(QDialog):
+    """Curvas, con la misma forma de uso que AdjustDialog (señal preview, start y values)."""
+    preview = Signal(dict)
+
+    def __init__(self, parent, title="Curvas", params=None, note=None, values=None, rgba=None):
+        super().__init__(parent)
+        import copy
+        self.setWindowTitle(title)
+        lay = QVBoxLayout(self)
+        top = QHBoxLayout()
+        top.addWidget(QLabel("Canal"))
+        self.channel = QComboBox()
+        for k, t in CHANNELS:
+            self.channel.addItem(t, k)
+        top.addWidget(self.channel)
+        top.addSpacing(16)
+        top.addWidget(QLabel("Ajuste rápido"))
+        self.preset = QComboBox()
+        for name, _ in CURVE_PRESETS:
+            self.preset.addItem(name)
+        top.addWidget(self.preset, 1)
+        lay.addLayout(top)
+        self.editor = CurveEditor(rgba)
+        if values:
+            for k, _ in CHANNELS:
+                if values.get(k):
+                    self.editor.curves[k] = copy.deepcopy(values[k])
+        lay.addWidget(self.editor, 1)
+        self.info = QLabel("Clic para añadir un punto · arrastra para moverlo · doble clic para quitarlo")
+        self.info.setObjectName("muted")
+        lay.addWidget(self.info)
+        bottom = QHBoxLayout()
+        self.show_preview = QCheckBox("Vista previa")
+        self.show_preview.setChecked(True)
+        self.show_preview.toggled.connect(self._changed)
+        reset = QPushButton("Restablecer")
+        reset.clicked.connect(self._reset)
+        bottom.addWidget(self.show_preview)
+        bottom.addStretch()
+        bottom.addWidget(reset)
+        lay.addLayout(bottom)
+        lay.addWidget(_buttons(self, "Aplicar"))
+        self.channel.currentIndexChanged.connect(self._channel)
+        self.preset.activated.connect(self._preset)
+        self.editor.changed.connect(self._edited)
+        self.editor.hover.connect(self.info.setText)
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(90)
+        self._timer.timeout.connect(lambda: self.preview.emit(self.values() if self.show_preview.isChecked() else {}))
+
+    def _channel(self, i):
+        self.editor.channel = self.channel.itemData(i)
+        self.editor.update()
+
+    def _preset(self, i):
+        pts = CURVE_PRESETS[i][1]
+        if pts is None:
+            return
+        import copy
+        self.editor.curves[self.editor.channel] = copy.deepcopy(pts)
+        self.editor.update()
+        self._changed()
+
+    def _edited(self):
+        self.preset.setCurrentIndex(0)
+        self._changed()
+
+    def _reset(self):
+        self.editor.curves = {k: [[0, 0], [255, 255]] for k, _ in CHANNELS}
+        self.editor.update()
+        self._changed()
+
+    def _changed(self, *_):
+        self._timer.start()
+
+    def start(self):
+        self._timer.start(10)
+
+    def values(self):
+        import copy
+        return copy.deepcopy(self.editor.curves)
 
 
 # ================================================================ texto

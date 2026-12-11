@@ -20,7 +20,8 @@ Python 3.11 + PySide6 + NumPy + OpenCV (headless) + Pillow.
 
 ## Estructura (`fotofacil/`)
 - `document.py`: `ImageDoc` (capas, selección, historial, composición) y `Layer`. Modos de fusión en `BLEND_MODES`.
-- `canvas.py`: el lienzo (zoom, desplazamiento) y todas las herramientas.
+- `canvas.py`: el lienzo (zoom, desplazamiento) y todas las herramientas (pinceles de efecto con `_update_effect`;
+  corrector y corrector puntual se calculan al soltar en `_finish_heal`; el dedo, en `_smudge`).
 - `imageops.py`: numpy ↔ QImage, ajustes, filtros, varita mágica, máscaras.
 - `fileio.py`: PSD (lector y escritor propios), ORA, formatos planos.
 - `main_window.py` (menús, operaciones, ajustes con `ADJUST`), `panels.py` (capas, historial, colores), `dialogs.py`.
@@ -35,6 +36,16 @@ Python 3.11 + PySide6 + NumPy + OpenCV (headless) + Pillow.
 - Al pintar, el trazo va a un búfer del tamaño del lienzo y se combina con la capa original en cada movimiento
   (`_update_live`): así la opacidad es uniforme y la selección recorta.
 - Selección: máscara numpy uint8 del tamaño del lienzo, o None.
+- Máscara de capa (`Layer.mask`): numpy uint8 del **mismo tamaño que la imagen de la capa** (o None), inmutable como
+  la selección. Toda operación que cambie el tamaño o la posición de la imagen (ensure_covers_canvas, recortar,
+  escalar, girar, voltear, transformar) debe hacer lo mismo con la máscara. `doc.painting_mask()` dice si las
+  herramientas pintan en ella (pincel y borrador en grises; mientras se pinta, la vista previa va en `doc.live_mask`).
+- Capa de ajuste (`Layer.adjust = {"key", "vals"}`, claves de `imageops.ADJUST_LAYER_KEYS`): imagen vacía del tamaño
+  del lienzo y siempre con máscara. `ImageDoc._render_adjust` lee lo ya pintado en el dispositivo del pintor y lo
+  reescribe: `render` debe pintar sobre una QImage y recibir `rect` para no recalcular todo.
+- La tabla de ajustes y filtros está en `imageops.ADJUST` (Curvas usa su propio diálogo, `CurvesDialog`).
+- PSD: las máscaras van como en Photoshop (canal -2; comprobado que Photoshop 2025 las abre igual). Las capas de ajuste
+  van vacías con un bloque propio `FFaj` (JSON): Photoshop las ve vacías. En ORA, atributos `fotofacil-*`.
 - PSD: se escribe sin comprimir (RGB 8 bits, capas con nombre unicode `luni`). El lector propio entiende sin comprimir,
   RLE y ZIP; Pillow no sirve para las capas (falla con capas que se salen del lienzo).
 

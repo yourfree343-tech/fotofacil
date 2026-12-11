@@ -2,18 +2,21 @@
 import json
 import os
 
+import numpy as np
+
 from PySide6.QtCore import QPoint, QRect, QSettings, QSize, Qt, QTimer
 from PySide6.QtGui import QAction, QActionGroup, QColor, QImage, QKeySequence, QPainter
-from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, QDockWidget, QFileDialog, QFrame,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QDockWidget, QFileDialog,
+                               QFrame,
                                QHBoxLayout, QInputDialog, QLabel, QMainWindow, QMessageBox, QProgressDialog,
                                QPushButton, QSizePolicy, QSpinBox, QStackedWidget, QTabWidget, QToolBar,
                                QToolButton, QVBoxLayout, QWidget)
 
 from . import APP_NAME, SETTINGS, __publisher__, __version__, fileio, icons, theme
 from . import imageops as ops
-from .canvas import TOOL_NAMES, Canvas
-from .dialogs import (AdjustDialog, CanvasSizeDialog, ExportDialog, ImageSizeDialog, LayerPropsDialog,
-                      NewImageDialog, TextDialog, TransformDialog, render_text)
+from .canvas import PAINT_TOOLS, TOOL_NAMES, Canvas
+from .dialogs import (AdjustDialog, CanvasSizeDialog, CurvesDialog, ExportDialog, ImageSizeDialog,
+                      LayerPropsDialog, NewImageDialog, TextDialog, TransformDialog, render_text)
 from .document import ImageDoc, Layer, new_image
 from .icon import make_icon, make_pixmap
 from .panels import ColorWell, HistoryPanel, LayersPanel
@@ -25,7 +28,8 @@ TOOLS = [  # clave, icono, atajo
     ("move", "move", "V"), ("marquee", "marquee", "M"), ("ellipse_sel", "marquee_ellipse", "Shift+M"),
     ("lasso", "lasso", "L"), ("wand", "wand", "W"), ("crop", "crop", "C"), ("eyedropper", "eyedropper", "I"),
     None,
-    ("brush", "brush", "B"), ("eraser", "eraser", "E"), ("clone", "clone", "S"), ("bucket", "bucket", "G"),
+    ("brush", "brush", "B"), ("eraser", "eraser", "E"), ("clone", "clone", "S"), ("heal", "heal", "J"),
+    ("spot", "spot", "Shift+J"), ("tone", "dodge", "O"), ("focus", "focus_drop", "R"), ("bucket", "bucket", "G"),
     ("gradient", "gradient", "Shift+G"), ("shape", "shape", "U"), ("text", "text", "T"),
     None,
     ("hand", "hand", "H"), ("zoom", "zoom", "Z"),
@@ -40,6 +44,10 @@ DEFAULT_OPTS = {
     "brush": {"size": 20, "hardness": 80, "opacity": 100},
     "eraser": {"size": 40, "hardness": 80, "opacity": 100},
     "clone": {"size": 40, "hardness": 50, "opacity": 100},
+    "heal": {"size": 30, "hardness": 50, "opacity": 100},
+    "spot": {"size": 24, "hardness": 60, "opacity": 100},
+    "tone": {"size": 60, "hardness": 20, "exposure": 40, "effect": "dodge", "range": "midtones"},
+    "focus": {"size": 40, "hardness": 30, "strength": 60, "effect": "blur"},
     "bucket": {"tolerance": 32, "contiguous": True, "sample_all": False, "opacity": 100},
     "gradient": {"type": "linear", "colors": "fg_bg", "opacity": 100, "reverse": False},
     "shape": {"kind": "rect", "fill": True, "stroke": False, "width": 6, "radius": 24, "opacity": 100},
@@ -54,6 +62,10 @@ HINTS = {
     "wand": "Clic en un color para seleccionarlo · Mayús: añadir · Alt: restar",
     "eyedropper": "Clic: color principal · Alt + clic: color secundario",
     "clone": "Alt + clic para elegir el origen; después pinta para copiarlo",
+    "heal": "Alt + clic en una zona limpia; al pintar, copia su textura y la iguala al tono de lo que la rodea",
+    "spot": "Pinta sobre granos, manchas o cables: al soltar se rellenan con lo que hay alrededor",
+    "tone": "Pinta para aclarar (sobreexponer), oscurecer (subexponer) o cambiar la saturación (esponja)",
+    "focus": "Pinta para desenfocar o enfocar una zona, o arrastra los colores con el dedo",
     "text": "Haz clic donde quieras el texto, o sobre un texto para editarlo",
     "hand": "Arrastra para moverte por la imagen (o mantén pulsada la barra espaciadora con cualquier herramienta)",
     "zoom": "Clic: acercar · Alt + clic: alejar · Ctrl + rueda: zoom en cualquier herramienta",
@@ -103,6 +115,8 @@ class MainWindow(QMainWindow):
 
         self.layers = LayersPanel(self.pal)
         self.layers.action.connect(self.layer_action)
+        self.layers.targetChosen.connect(self.choose_target)
+        self.layers.adjustRequested.connect(self.new_adjust_layer)
         self.layer_dock = QDockWidget("Capas", self)
         self.layer_dock.setObjectName("capas")
         self.layer_dock.setWidget(self.layers)
@@ -122,9 +136,11 @@ class MainWindow(QMainWindow):
         self.doc_actions = []
         self._build_actions()
         self.status_pos = QLabel("")
+        self.status_target = QLabel("")
+        self.status_target.setObjectName("muted")
         self.status_size = QLabel("")
         self.status_zoom = QLabel("")
-        for w in (self.status_pos, self.status_size, self.status_zoom):
+        for w in (self.status_target, self.status_pos, self.status_size, self.status_zoom):
             self.statusBar().addPermanentWidget(w)
         self.statusBar().setSizeGripEnabled(False)
         self.apply_theme(self.theme_mode)
@@ -374,7 +390,7 @@ class MainWindow(QMainWindow):
         m = mb.addMenu("&Imagen")
         adj = m.addMenu("Ajustes")
         for text, key, sc in (("Brillo y contraste…", "brightness", None), ("Niveles…", "levels", "Ctrl+L"),
-                              ("Exposición…", "exposure", None),
+                              ("Curvas…", "curves", "Ctrl+M"), ("Exposición…", "exposure", None),
                               ("Tono y saturación…", "hue", "Ctrl+U"), ("Intensidad…", "vibrance", None),
                               ("Temperatura y tinte…", "temperature", None), (None, None, None),
                               ("Blanco y negro", "grayscale", "Ctrl+Shift+U"), ("Sepia…", "sepia", None),
@@ -405,6 +421,22 @@ class MainWindow(QMainWindow):
         m.addAction(A("Capa vía copiar", lambda: self.layer_action("via_copiar"), "Ctrl+J"))
         m.addAction(A("Capa vía cortar", lambda: self.layer_action("via_cortar"), "Ctrl+Shift+J"))
         m.addAction(A("Eliminar capa", lambda: self.layer_action("borrar")))
+        m.addSeparator()
+        self.adjust_menu = m.addMenu("Nueva capa de ajuste")
+        self._fill_adjust_menu(self.adjust_menu)
+        mm = m.addMenu("Máscara de capa")
+        mm.addAction(A("Añadir: mostrar todo", lambda: self.layer_action("mascara")))
+        mm.addAction(A("Añadir: ocultar todo", lambda: self.layer_action("mascara_ocultar")))
+        mm.addAction(A("Añadir a partir de la selección", lambda: self.layer_action("mascara_sel")))
+        mm.addSeparator()
+        self.a_edit_mask = A("Pintar en la máscara", lambda: self.layer_action("editar_mascara"))
+        self.a_edit_mask.setCheckable(True)
+        mm.addAction(self.a_edit_mask)
+        mm.addAction(A("Activar o desactivar la máscara", lambda: self.layer_action("mascara_on")))
+        mm.addAction(A("Invertir la máscara", lambda: self.layer_action("mascara_invertir")))
+        mm.addSeparator()
+        mm.addAction(A("Aplicar la máscara", lambda: self.layer_action("mascara_aplicar")))
+        mm.addAction(A("Eliminar la máscara", lambda: self.layer_action("mascara_borrar")))
         m.addSeparator()
         m.addAction(A("Propiedades de la capa…", lambda: self.layer_action("propiedades")))
         m.addAction(A("Transformar capa…", self.transform_layer, "Ctrl+T"))
@@ -559,6 +591,12 @@ class MainWindow(QMainWindow):
         wl.addWidget(self.well)
         rail.addWidget(wrap)
 
+    def _fill_adjust_menu(self, menu):
+        for key in ops.ADJUST_LAYER_KEYS:
+            title = ops.ADJUST[key][0]
+            menu.addAction(self._act(title + ("…" if ops.ADJUST[key][2] else ""),
+                                     lambda k=key: self.new_adjust_layer(k)))
+
     def _fill_recent(self):
         self.recent_menu.clear()
         rec = self.recent_files()
@@ -635,10 +673,22 @@ class MainWindow(QMainWindow):
             tb.addWidget(sp)
             return c
 
-        if key in ("brush", "eraser", "clone"):
+        if key in ("brush", "eraser", "clone", "heal", "spot"):
             self.size_spin = spin("size", "Tamaño", 1, 1000, " px")
             spin("hardness", "Dureza", 0, 100, " %")
             spin("opacity", "Opacidad", 1, 100, " %")
+        elif key == "tone":
+            combo("effect", "Efecto", [("dodge", "Sobreexponer (aclarar)"), ("burn", "Subexponer (oscurecer)"),
+                                       ("sponge", "Esponja: saturar"), ("desaturate", "Esponja: desaturar")])
+            combo("range", "Zona", [("shadows", "Sombras"), ("midtones", "Medios tonos"), ("highlights", "Luces")])
+            self.size_spin = spin("size", "Tamaño", 1, 1000, " px")
+            spin("hardness", "Dureza", 0, 100, " %")
+            spin("exposure", "Intensidad", 1, 100, " %")
+        elif key == "focus":
+            combo("effect", "Efecto", [("blur", "Desenfocar"), ("sharpen", "Enfocar"), ("smudge", "Dedo")])
+            self.size_spin = spin("size", "Tamaño", 1, 1000, " px")
+            spin("hardness", "Dureza", 0, 100, " %")
+            spin("strength", "Intensidad", 1, 100, " %")
         elif key == "move":
             check("auto_select", "Elegir la capa al hacer clic")
         elif key in ("wand", "bucket"):
@@ -695,7 +745,7 @@ class MainWindow(QMainWindow):
             self.canvas.update()
 
     def change_size(self, direction):
-        if self.tool not in ("brush", "eraser", "clone"):
+        if self.tool not in PAINT_TOOLS:
             return
         o = self.opts[self.tool]
         s = o["size"]
@@ -747,6 +797,7 @@ class MainWindow(QMainWindow):
         c.cropRequested.connect(self.apply_crop)
         c.cropChanged.connect(self._crop_buttons)
         doc.historyChanged.connect(lambda c=c: self._doc_state(c))
+        doc.layersChanged.connect(lambda c=c: c is self.canvas and self._update_ui())
         doc.sizeChanged.connect(lambda c=c: c is self.canvas and self._update_status())
         i = self.tabs.addTab(c, doc.name)
         self.tabs.setTabToolTip(i, doc.path or doc.name)
@@ -797,7 +848,11 @@ class MainWindow(QMainWindow):
             self.a_undo.setText(f"Deshacer «{d.history[d.pos].label}»" if d.can_undo() else "Deshacer")
             self.a_redo.setText(f"Rehacer «{d.history[d.pos + 1].label}»" if d.can_redo() else "Rehacer")
             self.setWindowTitle(f"{'● ' if d.dirty else ''}{d.name} — {APP}")
+            on_mask = d.painting_mask()
+            self.status_target.setText("Pintando en la máscara (negro oculta, blanco muestra)" if on_mask else "")
+            self.a_edit_mask.setChecked(on_mask)
         else:
+            self.status_target.setText("")
             self.setWindowTitle(APP)
             self.status_zoom.setText("")
             self.status_pos.setText("")
@@ -879,7 +934,7 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _has_layers(d):
-        return len(d.layers) > 1 or any(not l.visible or l.opacity < 1 for l in d.layers)
+        return len(d.layers) > 1 or d.has_extras() or any(not l.visible or l.opacity < 1 for l in d.layers)
 
     def save_as(self, suggested=None):
         d = self.doc
@@ -928,7 +983,11 @@ class MainWindow(QMainWindow):
             return False
         QApplication.restoreOverrideCursor()
         d.mark_saved()
-        self.statusBar().showMessage(f"Guardado: {path}", 5000)
+        if path.lower().endswith(".psd") and any(l.adjust for l in d.layers):
+            self.statusBar().showMessage(f"Guardado: {path}. Las capas de ajuste se conservan para FotoFácil; "
+                                         "Photoshop las mostrará como capas vacías.", 9000)
+        else:
+            self.statusBar().showMessage(f"Guardado: {path}", 5000)
         return True
 
     def export(self):
@@ -1203,41 +1262,13 @@ class MainWindow(QMainWindow):
         d.commit(title)
 
     # ================================================================ ajustes y filtros
-    ADJUST = {
-        "brightness": ("Brillo y contraste", ops.brightness_contrast,
-                       [("brightness", "Brillo", -100, 100, 0), ("contrast", "Contraste", -100, 100, 0)]),
-        "levels": ("Niveles", ops.levels,
-                   [("black", "Negro", 0, 254, 0), ("white", "Blanco", 1, 255, 255),
-                    ("gamma", "Medios tonos", 0.1, 5.0, 1.0, "float")]),
-        "exposure": ("Exposición", ops.exposure, [("ev", "Exposición (pasos)", -5.0, 5.0, 0.0, "float")]),
-        "hue": ("Tono y saturación", ops.hue_saturation,
-                [("hue", "Tono", -180, 180, 0), ("saturation", "Saturación", -100, 100, 0),
-                 ("lightness", "Luminosidad", -100, 100, 0)]),
-        "vibrance": ("Intensidad", ops.vibrance, [("amount", "Intensidad", -100, 100, 30)]),
-        "temperature": ("Temperatura y tinte", ops.temperature,
-                        [("temp", "Temperatura (frío ↔ cálido)", -100, 100, 0),
-                         ("tint", "Tinte (verde ↔ magenta)", -100, 100, 0)]),
-        "grayscale": ("Blanco y negro", ops.grayscale, []),
-        "sepia": ("Sepia", ops.sepia, [("amount", "Intensidad", 0, 100, 100)]),
-        "invert": ("Invertir colores", ops.invert, []),
-        "threshold": ("Umbral", ops.threshold, [("level", "Nivel", 1, 255, 128)]),
-        "posterize": ("Posterizar", ops.posterize, [("n", "Niveles por canal", 2, 32, 4)]),
-        "auto": ("Corrección automática", ops.auto_levels, []),
-        "blur": ("Desenfoque gaussiano", ops.gaussian_blur, [("radius", "Radio (px)", 0.1, 200.0, 4.0, "float")]),
-        "motion": ("Desenfoque de movimiento", ops.motion_blur,
-                   [("distance", "Distancia (px)", 1, 300, 20), ("angle", "Ángulo (°)", -180, 180, 0)]),
-        "sharpen": ("Enfocar", ops.sharpen,
-                    [("amount", "Cantidad (%)", 1, 500, 80), ("radius", "Radio (px)", 0.3, 20.0, 1.5, "float")]),
-        "noise": ("Añadir ruido", ops.add_noise,
-                  [("amount", "Cantidad", 1, 100, 10), ("mono", "Monocromático", 0, 1, True, "bool")]),
-        "denoise": ("Reducir ruido", ops.denoise, [("strength", "Intensidad", 1, 20, 5)]),
-        "median": ("Mediana", ops.median, [("size", "Radio", 3, 31, 3)]),
-        "pixelate": ("Pixelar", ops.pixelate, [("size", "Tamaño de celda (px)", 2, 200, 12)]),
-        "vignette": ("Viñeta", ops.vignette,
-                     [("amount", "Intensidad", 0, 100, 50), ("size", "Centro libre (%)", 0, 100, 60)]),
-        "emboss": ("Relieve", ops.emboss, [("strength", "Intensidad", 0.2, 5.0, 1.0, "float")]),
-        "edges": ("Bordes (dibujo)", ops.edges, []),
-    }
+    ADJUST = ops.ADJUST
+
+    def _adjust_dialog(self, key, values=None, rgba=None):
+        title, _func, params = ops.ADJUST[key]
+        if params == "curves":
+            return CurvesDialog(self, title, values=values, rgba=rgba)
+        return AdjustDialog(self, title, params, values=values)
 
     def adjust(self, key):
         d = self.doc
@@ -1247,9 +1278,17 @@ class MainWindow(QMainWindow):
         if not layer.visible:
             self.statusBar().showMessage("La capa está oculta: muéstrala para ajustarla.", 5000)
             return
-        title, func, params = self.ADJUST[key]
+        on_mask = d.painting_mask()
+        if layer.adjust and not on_mask:
+            self.statusBar().showMessage("Es una capa de ajuste: haz doble clic en ella para cambiarla.", 5000)
+            return
+        title, func, params = ops.ADJUST[key]
         QApplication.setOverrideCursor(Qt.WaitCursor)
-        rgba = ops.to_rgba(layer.image)
+        if on_mask:
+            g = layer.mask
+            rgba = np.dstack([g, g, g, np.full_like(g, 255)])
+        else:
+            rgba = ops.to_rgba(layer.image)
         sel = d.selection_for_layer(layer)
         QApplication.restoreOverrideCursor()
         state = {"vals": None, "img": None}
@@ -1257,34 +1296,110 @@ class MainWindow(QMainWindow):
         def compute(vals):
             QApplication.setOverrideCursor(Qt.WaitCursor)
             try:
-                out = ops.from_rgba(func(rgba, **vals))
-                return d.apply_masked(layer, out, sel)
+                out = func(rgba, **vals)
+                if on_mask:
+                    m = out[..., 0]
+                    if sel is not None:
+                        k = ops.to_gray(sel).astype(np.float32) / 255
+                        m = np.round(layer.mask + (m.astype(np.float32) - layer.mask) * k).astype(np.uint8)
+                    return np.ascontiguousarray(m)
+                return d.apply_masked(layer, ops.from_rgba(out), sel)
             finally:
                 QApplication.restoreOverrideCursor()
 
+        def show(res):
+            if on_mask:
+                d.set_live_mask(d.active, res, layer.rect())
+            else:
+                d.set_live(d.active, res, layer.rect())
+
+        def keep(res):
+            if on_mask:
+                layer.mask = res
+            else:
+                layer.image, layer.text = res, None
+            d.commit(title + (" (máscara)" if on_mask else ""))
+
         if not params:
-            img = compute({})
-            layer.image, layer.text = img, None
-            d.commit(title)
+            keep(compute({}))
             return
 
         def preview(vals):
             if not vals:
                 d.clear_live()
                 return
-            state["vals"], state["img"] = dict(vals), compute(vals)
-            d.set_live(d.active, state["img"], layer.rect())
+            state["vals"], state["img"] = vals, compute(vals)
+            show(state["img"])
 
-        dlg = AdjustDialog(self, title, params)
+        dlg = self._adjust_dialog(key, rgba=rgba)
         dlg.preview.connect(preview)
         dlg.start()
-        if dlg.exec() == AdjustDialog.Accepted:
+        if dlg.exec() == QDialog.Accepted:
             vals = dlg.values()
-            img = state["img"] if state["vals"] == vals and state["img"] is not None else compute(vals)
-            layer.image, layer.text = img, None
-            d.commit(title)
+            res = state["img"] if state["vals"] == vals and state["img"] is not None else compute(vals)
+            keep(res)
         else:
             d.clear_live()
+
+    # ================================================================ capas de ajuste y máscaras
+    def new_adjust_layer(self, key):
+        d = self.doc
+        if not d:
+            return
+        title, _func, params = ops.ADJUST[key]
+        vals = ops.default_values(key)
+        if params:
+            prev_active, prev_sel = d.active, d.selection
+            d.new_adjust_layer(key, vals)
+            d.composite()
+            d.layersChanged.emit()
+            if not self._edit_adjust(d.active, new=True):
+                del d.layers[d.active]          # cancelado: se quita sin dejar paso en el historial
+                d.active = prev_active
+                d.selection = prev_sel
+                d.composite()
+                d.layersChanged.emit()
+                return
+        else:
+            d.new_adjust_layer(key, vals)
+        d.commit(f"Capa de ajuste: {title}")
+
+    def _edit_adjust(self, index, new=False):
+        """Abre el ajuste de una capa de ajuste con vista previa. Devuelve True si se aceptó."""
+        d = self.doc
+        l = d.layers[index]
+        key = l.adjust["key"]
+        old = dict(l.adjust)
+        params = ops.ADJUST[key][2]
+        if not params:
+            return True
+        below = new_image(d.width, d.height)
+        p = QPainter(below)
+        d.render(p, layers=d.layers[:index])
+        p.end()
+        rgba = ops.to_rgba(below)
+
+        def preview(vals):
+            l.adjust = {"key": key, "vals": vals or ops.default_values(key)}
+            d.composite()
+
+        dlg = self._adjust_dialog(key, values=old["vals"], rgba=rgba)
+        dlg.preview.connect(preview)
+        dlg.start()
+        ok = dlg.exec() == QDialog.Accepted
+        l.adjust = {"key": key, "vals": dlg.values()} if ok else old
+        d.composite()
+        if ok and not new:
+            d.commit(f"Cambiar {ops.ADJUST[key][0].lower()}")
+        return ok
+
+    def choose_target(self, index, mask):
+        d = self.doc
+        if not d or not (0 <= index < len(d.layers)):
+            return
+        d.active = index
+        d.edit_mask = bool(mask and d.layers[index].mask is not None)
+        d.layersChanged.emit()
 
     # ================================================================ imagen
     def image_size(self):
@@ -1382,7 +1497,9 @@ class MainWindow(QMainWindow):
             d.active = i - 1
             d.commit("Bajar capa")
         elif key == "combinar":
-            if d.merge_down():
+            if d.active > 0 and d.layers[d.active - 1].adjust:
+                self.statusBar().showMessage("No se puede combinar sobre una capa de ajuste.", 5000)
+            elif d.merge_down():
                 d.commit("Combinar hacia abajo")
         elif key == "visibles":
             if d.merge_visible():
@@ -1390,7 +1507,52 @@ class MainWindow(QMainWindow):
         elif key == "aplanar":
             d.flatten()
             d.commit("Aplanar imagen")
+        elif key in ("mascara", "mascara_ocultar", "mascara_sel"):
+            if l.mask is not None:
+                self.statusBar().showMessage("La capa ya tiene máscara.", 4000)
+                return
+            if key == "mascara_sel" and not self._need_selection():
+                return
+            mode = {"mascara": "reveal", "mascara_ocultar": "hide", "mascara_sel": "selection"}[key]
+            if l.adjust is None:
+                d.ensure_covers_canvas(l)
+            d.add_mask(l, mode)
+            d.edit_mask = True
+            if mode == "selection":
+                d.set_selection(None)
+            d.commit("Añadir máscara")
+        elif key.startswith("mascara_") or key == "editar_mascara":
+            if l.mask is None:
+                self.statusBar().showMessage("La capa no tiene máscara (Capa > Máscara de capa).", 4000)
+                self._update_ui()
+                return
+            if key == "editar_mascara":
+                d.edit_mask = not d.edit_mask or bool(l.adjust)
+                d.layersChanged.emit()
+            elif key == "mascara_on":
+                l.mask_on = not l.mask_on
+                d.commit("Activar máscara" if l.mask_on else "Desactivar máscara")
+            elif key == "mascara_invertir":
+                l.mask = 255 - l.mask
+                d.commit("Invertir máscara")
+            elif key == "mascara_aplicar":
+                if l.adjust:
+                    self.statusBar().showMessage("Las capas de ajuste necesitan su máscara.", 4000)
+                    return
+                d.apply_layer_mask(l)
+                d.commit("Aplicar máscara")
+            elif key == "mascara_borrar":
+                if l.adjust:
+                    l.mask = np.full_like(l.mask, 255)
+                else:
+                    l.mask = None
+                d.commit("Eliminar máscara")
+        elif key == "ajuste" and l.adjust:
+            self._edit_adjust(d.active)
         elif key == "propiedades":
+            if l.adjust and self.sender() is self.layers:
+                self._edit_adjust(d.active)
+                return
             dlg = LayerPropsDialog(self, l)
             if dlg.exec() == LayerPropsDialog.Accepted:
                 l.name = dlg.name.text().strip() or l.name
@@ -1402,33 +1564,34 @@ class MainWindow(QMainWindow):
     def transform_layer(self):
         d = self.doc
         l = d.layer
-        orig = (l.image, l.x, l.y, l.text)
+        if l.adjust:
+            self.statusBar().showMessage("Una capa de ajuste no se puede transformar.", 4000)
+            return
+        orig = (l.image, l.x, l.y, l.text, l.mask)
         dlg = TransformDialog(self, l.image.width(), l.image.height())
 
         def preview(sx, sy, ang):
-            l.image, l.x, l.y = orig[0], orig[1], orig[2]
+            l.image, l.x, l.y, l.mask = orig[0], orig[1], orig[2], orig[4]
             old = l.rect()
             d.transform_layer(l, sx, sy, ang)
             d.composite(old.united(l.rect()))
         dlg.preview.connect(preview)
         ok = dlg.exec() == TransformDialog.Accepted
         if ok:
-            l.image, l.x, l.y = orig[0], orig[1], orig[2]
+            l.image, l.x, l.y, l.mask = orig[0], orig[1], orig[2], orig[4]
             d.transform_layer(l, dlg.sx.value() / 100, dlg.sy.value() / 100, dlg.angle.value())
             d.commit("Transformar capa")
         else:
-            l.image, l.x, l.y, l.text = orig
+            l.image, l.x, l.y, l.text, l.mask = orig
             d.composite()
 
     def quick_transform(self, sx=1, sy=1, angle=0):
         d = self.doc
         l = d.layer
+        if l.adjust:
+            return
         if angle in (90, -90, 180):
-            from PySide6.QtGui import QTransform
-            cx, cy = l.x + l.image.width() / 2, l.y + l.image.height() / 2
-            l.image = l.image.transformed(QTransform().rotate(angle))
-            l.x, l.y = round(cx - l.image.width() / 2), round(cy - l.image.height() / 2)
-            l.text = None
+            d.rotate_layer_90(l, angle)
         else:
             d.transform_layer(l, sx, sy, 0)
         d.commit("Voltear capa" if angle == 0 else "Girar capa")
@@ -1464,6 +1627,7 @@ class MainWindow(QMainWindow):
                 rows.append((TOOL_NAMES[t[0]], QKeySequence(t[2]).toString(QKeySequence.NativeText)))
         rows += [("", ""), ("Pincel", ""), ("Tamaño más pequeño / grande", "[  /  ]"),
                  ("Línea recta desde el último punto", "Mayús + clic"), ("Tomar un color", "Alt + clic"),
+                 ("Origen del tampón o del corrector", "Alt + clic"), ("Curvas", "Ctrl+M"),
                  ("Intercambiar colores / por defecto", "X  /  D"), ("", ""), ("Vista", ""),
                  ("Moverse por la imagen", "Barra espaciadora + arrastrar"), ("Zoom", "Ctrl + rueda"),
                  ("Ajustar / 100 %", "Ctrl+0  /  Ctrl+1"), ("", ""), ("Selección y capas", ""),

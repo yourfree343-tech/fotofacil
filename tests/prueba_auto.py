@@ -219,7 +219,7 @@ check(len(doc.layers) == n + 1 and doc.layer.text["text"] == "Hola €ñ", "capa
 # ------------------------------------------------ ajustes y filtros (sin diálogo)
 base = ops.to_rgba(doc.layers[0].image)
 for key, (title, func, params) in mw.MainWindow.ADJUST.items():
-    vals = {p[0]: p[4] for p in params}
+    vals = ops.default_values(key)
     out = func(base, **vals)
     if out.shape != base.shape or out.dtype != np.uint8:
         check(False, f"ajuste {key}")
@@ -280,6 +280,227 @@ check(d3.layers[-1].name == "Renombrada ñ", "el nombre con tildes se conserva e
 check(len(doc.history) <= 40, f"historial limitado ({len(doc.history)} pasos)")
 doc.goto(0)
 check(len(doc.layers) == 1, "volver al principio del historial")
+
+
+# ================================================ 1.1: curvas, capas de ajuste, máscaras y retoque
+from fotofacil.dialogs import AdjustDialog, CurvesDialog  # noqa: E402
+from fotofacil.document import Layer as L2  # noqa: E402
+
+
+def gray_doc(name, v=128, w_=300, h_=200):
+    d = ImageDoc(w_, h_, name, QColor(v, v, v))
+    cv = w.add_doc(d)
+    app.processEvents()
+    cv.fit()
+    return d, cv
+
+
+def patch_dialog(cls, vals, ok=True):
+    """Los diálogos son modales: se sustituye exec por uno que fija los valores y acepta (o cancela)."""
+    def fake_exec(self):
+        self.values = lambda: vals
+        return cls.Accepted if ok else cls.Rejected
+    cls.exec = fake_exec
+
+
+# ---- curvas
+lut = ops._monotone([[0, 0], [128, 180], [255, 255]])
+check(abs(lut[128] - 180) < 1 and lut[0] == 0 and lut[255] == 255 and np.all(np.diff(lut) >= 0),
+      "curva monótona que pasa por los puntos")
+d4, c4 = gray_doc("Curvas")
+orig_exec_c, orig_exec_a = CurvesDialog.exec, AdjustDialog.exec
+patch_dialog(CurvesDialog, {"rgb": [[0, 0], [128, 180], [255, 255]], "r": ops.LINEAR, "g": ops.LINEAR,
+                            "b": ops.LINEAR})
+w.adjust("curves")
+v = px(d4, 50, 50).red()
+check(178 <= v <= 182 and d4.history[-1].label == "Curvas", f"curvas desde el menú (128 → {v})")
+dlg = CurvesDialog(w, rgba=ops.to_rgba(d4.cache))
+dlg.editor.resize(300, 300)
+send_e = dlg.editor
+pt = send_e.to_screen(64, 64)
+QApplication.sendEvent(send_e, QMouseEvent(QEvent.MouseButtonPress, pt, send_e.mapToGlobal(pt), Qt.LeftButton,
+                                           Qt.LeftButton, Qt.NoModifier))
+pt2 = send_e.to_screen(64, 120)
+QApplication.sendEvent(send_e, QMouseEvent(QEvent.MouseMove, pt2, send_e.mapToGlobal(pt2), Qt.NoButton,
+                                           Qt.LeftButton, Qt.NoModifier))
+QApplication.sendEvent(send_e, QMouseEvent(QEvent.MouseButtonRelease, pt2, send_e.mapToGlobal(pt2), Qt.LeftButton,
+                                           Qt.NoButton, Qt.NoModifier))
+rgbpts = CurvesDialog.values(dlg)["rgb"]
+check(len(rgbpts) == 3 and abs(rgbpts[1][0] - 64) <= 1 and abs(rgbpts[1][1] - 120) <= 2,
+      f"el editor de curvas añade y mueve un punto ({rgbpts})")
+dlg.deleteLater()
+
+# ---- capas de ajuste
+d4.undo()
+n = len(d4.layers)
+w.new_adjust_layer("invert")
+check(len(d4.layers) == n + 1 and d4.layer.adjust["key"] == "invert" and px(d4, 50, 50).red() == 127,
+      "capa de ajuste «Invertir» (128 → 127)")
+check(ops.to_premul(d4.layers[0].image)[50, 50, 2] == 128, "la capa de abajo no cambia")
+d4.undo()
+check(len(d4.layers) == n and px(d4, 50, 50).red() == 128, "deshacer la capa de ajuste")
+patch_dialog(AdjustDialog, {"brightness": 40, "contrast": 0})
+w.new_adjust_layer("brightness")
+v1 = px(d4, 50, 50).red()
+check(v1 > 160, f"capa de ajuste de brillo ({v1})")
+patch_dialog(AdjustDialog, {"brightness": -40, "contrast": 0})
+w.layers.list.setFocus()
+w._edit_adjust(d4.active)
+v2 = px(d4, 50, 50).red()
+check(v2 < 100 and d4.layer.adjust["vals"]["brightness"] == -40, f"cambiar el ajuste de la capa ({v2})")
+patch_dialog(AdjustDialog, {"brightness": 90, "contrast": 0}, ok=False)
+nl = len(d4.layers)
+w.new_adjust_layer("brightness")
+check(len(d4.layers) == nl and px(d4, 50, 50).red() == v2, "cancelar una capa de ajuste nueva no deja nada")
+# pintar en la máscara de la capa de ajuste (negro: quita el efecto)
+w.set_color(QColor("black"))
+w.select_tool("brush")
+w.opts["brush"].update(size=30, hardness=100, opacity=100)
+check(d4.painting_mask(), "en una capa de ajuste se pinta en su máscara")
+drag(c4, [(150, 100), (151, 100)])
+check(px(d4, 150, 100).red() == 128 and px(d4, 50, 50).red() == v2,
+      "pintar de negro en la máscara quita el ajuste solo ahí")
+d4.layer.opacity = 0.5
+d4.commit("Opacidad")
+v3 = px(d4, 50, 50).red()
+check(abs(v3 - (128 + v2) / 2) <= 2, f"opacidad de la capa de ajuste ({v3})")
+
+# ---- máscaras de capa
+d5, c5 = gray_doc("Máscaras", 255)
+d5.add_layer(L2("Roja", ops.from_rgba(np.dstack([np.full((200, 300), 255, np.uint8), np.zeros((200, 300), np.uint8),
+                                                   np.zeros((200, 300), np.uint8),
+                                                   np.full((200, 300), 255, np.uint8)]))))
+d5.commit("Roja")
+w.layer_action("mascara")
+check(d5.layer.mask is not None and d5.painting_mask() and px(d5, 10, 10) == QColor(255, 0, 0),
+      "añadir máscara (todo visible)")
+w.set_color(QColor("black"))
+drag(c5, [(100, 100), (101, 100)])
+check(px(d5, 100, 100) == QColor(255, 255, 255) and px(d5, 10, 10) == QColor(255, 0, 0),
+      "pintar de negro en la máscara oculta la capa")
+check(ops.to_rgba(d5.layer.image)[100, 100, 0] == 255, "los píxeles de la capa siguen intactos")
+check(d5.history[-1].label == "Pincel en la máscara", "paso del historial «Pincel en la máscara»")
+w.set_color(QColor("white"), True)
+w.select_tool("eraser")
+w.opts["eraser"].update(size=30, hardness=100, opacity=100)
+drag(c5, [(100, 100), (101, 100)])
+check(px(d5, 100, 100) == QColor(255, 0, 0), "el borrador en la máscara vuelve a mostrar")
+w.layer_action("mascara_invertir")
+check(px(d5, 10, 10) == QColor(255, 255, 255), "invertir la máscara")
+w.layer_action("mascara_on")
+check(px(d5, 10, 10) == QColor(255, 0, 0), "desactivar la máscara")
+w.layer_action("mascara_on")
+w.adjust("invert")
+check(px(d5, 10, 10) == QColor(255, 0, 0) and d5.history[-1].label.endswith("(máscara)"),
+      "un ajuste con la máscara activa cambia la máscara")
+w.choose_target(d5.active, False)
+check(not d5.painting_mask(), "elegir pintar en la capa")
+w.choose_target(d5.active, True)
+w.layer_action("mascara_aplicar")
+check(d5.layer.mask is None and ops.to_rgba(d5.layer.image)[10, 10, 3] == 255 and px(d5, 10, 10) == QColor(255, 0, 0),
+      "aplicar la máscara")
+d5.undo()
+w.select_tool("marquee")
+drag(c5, [(20, 20), (80, 80)])
+d5.layer.mask = None
+d5.commit("sin máscara")
+w.layer_action("mascara_sel")
+check(px(d5, 50, 50) == QColor(255, 0, 0) and px(d5, 150, 150) == QColor(255, 255, 255),
+      "máscara a partir de la selección")
+# la máscara acompaña a la capa al girar, voltear, recortar y transformar
+before = ops.to_premul(d5.flattened())
+w.rotate_image(90)
+w.rotate_image(270)
+w.flip_image(True)
+w.flip_image(True)
+check(np.array_equal(before, ops.to_premul(d5.flattened())), "girar y voltear la imagen respetan la máscara")
+d5.transform_layer(d5.layer, 0.5, 0.5, 0)
+d5.commit("Transformar")
+check(d5.layer.mask.shape == (d5.layer.image.height(), d5.layer.image.width()), "transformar escala la máscara")
+d5.undo()
+w.quick_transform(angle=90)
+check(d5.layer.mask.shape == (d5.layer.image.height(), d5.layer.image.width()), "girar la capa gira la máscara")
+d5.undo()
+
+# ---- guardar y abrir con máscaras y capas de ajuste
+d5.add_layer(L2("Ajuste", ops.from_rgba(np.zeros((200, 300, 4), np.uint8))))
+d5.layers.pop(d5.active)
+d5.active = len(d5.layers) - 1
+d5.new_adjust_layer("hue", {"hue": 120, "saturation": 0, "lightness": 0})
+d5.layer.mask[:, :50] = 0
+d5.commit("Ajuste")
+flat5 = ops.to_premul(d5.flattened())
+for ext in (".psd", ".ora"):
+    p = os.path.join(OUT, "mascaras" + ext)
+    fileio.save(d5, p)
+    e = fileio.open_image(p)
+    dif = int(np.abs(ops.to_premul(e.flattened()).astype(int) - flat5.astype(int)).max())
+    ok = (len(e.layers) == len(d5.layers) and e.layers[-1].adjust and e.layers[-1].adjust["key"] == "hue"
+          and e.layers[-2].mask is not None)
+    check(ok and dif <= 2, f"guardar y abrir {ext} con máscara y capa de ajuste (dif. {dif})")
+
+# ---- pincel corrector y corrector puntual
+d6, c6 = gray_doc("Retoque", 200)
+img = ops.to_rgba(d6.layers[0].image)
+yy, xx = np.mgrid[0:200, 0:300]
+img[..., 0] = img[..., 1] = img[..., 2] = (120 + xx * 0.3).astype(np.uint8)
+img[95:106, 145:156, :3] = 0                   # mancha negra
+d6.layers[0].image = ops.from_rgba(img)
+d6.commit("Base")
+w.select_tool("spot")
+w.opts["spot"].update(size=24, hardness=80, opacity=100)
+drag(c6, [(150, 100), (151, 100)])
+v = px(d6, 150, 100).red()
+check(abs(v - (120 + 150 * 0.3)) < 25, f"el corrector puntual borra la mancha ({v})")
+d6.undo()
+w.select_tool("heal")
+click(c6, (60, 100), Qt.AltModifier)
+drag(c6, [(150, 100), (151, 100)])
+v = px(d6, 150, 100).red()
+check(abs(v - (120 + 150 * 0.3)) < 25 and d6.history[-1].label == "Pincel corrector",
+      f"el pincel corrector borra la mancha con el tono de alrededor ({v})")
+
+# ---- sobreexponer, subexponer, esponja
+d7, c7 = gray_doc("Tono", 128)
+w.select_tool("tone")
+w.opts["tone"].update(size=40, hardness=100, exposure=80, effect="dodge", range="midtones")
+drag(c7, [(60, 100), (61, 100)])
+check(px(d7, 60, 100).red() > 150 and px(d7, 200, 100).red() == 128, f"sobreexponer aclara ({px(d7, 60, 100).red()})")
+w.opts["tone"]["effect"] = "burn"
+drag(c7, [(200, 100), (201, 100)])
+check(px(d7, 200, 100).red() < 110, f"subexponer oscurece ({px(d7, 200, 100).red()})")
+w.set_color(QColor(220, 40, 40))
+w.select_tool("brush")
+w.opts["brush"].update(size=60)
+drag(c7, [(150, 40), (151, 40)])
+w.select_tool("tone")
+w.opts["tone"].update(effect="desaturate", exposure=100)
+drag(c7, [(150, 40), (151, 40)])
+cc = px(d7, 150, 40)
+check(abs(cc.red() - cc.green()) < 20, f"la esponja desatura ({cc.red()}, {cc.green()}, {cc.blue()})")
+
+# ---- desenfocar, enfocar y dedo
+d8, c8 = gray_doc("Enfoque", 255)
+img = ops.to_rgba(d8.layers[0].image)
+img[:, :, :3] = np.where(((xx // 4 + yy // 4) % 2 == 0)[..., None], 0, 255).astype(np.uint8)
+d8.layers[0].image = ops.from_rgba(img)
+d8.commit("Damero")
+w.select_tool("focus")
+w.opts["focus"].update(size=50, hardness=100, strength=100, effect="blur")
+drag(c8, [(100, 100), (101, 100)])
+reg = ops.to_rgba(d8.layers[0].image)[90:110, 90:110, 0].astype(int)
+check(reg.std() < 60, f"desenfocar suaviza el damero (desv. {reg.std():.0f})")
+d9, c9 = gray_doc("Dedo", 255)
+img = ops.to_rgba(d9.layers[0].image)
+img[:, :150, 1:3] = 0                           # mitad izquierda roja
+d9.layers[0].image = ops.from_rgba(img)
+d9.commit("Mitad")
+w.select_tool("focus")
+w.opts["focus"].update(size=30, hardness=100, strength=90, effect="smudge")
+drag(c9, [(120, 100)] + [(120 + i * 5, 100) for i in range(1, 17)])
+cc = px(d9, 170, 100)
+check(cc.green() < 230 and cc.red() > 200, f"el dedo arrastra el rojo ({cc.red()}, {cc.green()}, {cc.blue()})")
+CurvesDialog.exec, AdjustDialog.exec = orig_exec_c, orig_exec_a
 
 for cv in w.canvases():
     cv.doc.dirty = False

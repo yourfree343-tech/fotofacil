@@ -24,6 +24,17 @@ def diagnostico(out):
             f(a)
         m = ops.color_region(a, 5, 5, 10)
         lines.append(f"OpenCV y filtros: bien (varita: {int((m > 0).sum())} px)")
+        import numpy as np
+        mk = np.zeros(a.shape[:2], np.uint8)
+        mk[40:80, 60:120] = 255
+        pm = ops.to_premul(d.flattened())
+        ops.heal(pm, pm, mk, mk / 255.0)
+        ops.spot_heal(pm, mk, 4)
+        ops.curves(a, rgb=[[0, 0], [128, 170], [255, 255]])
+        lines.append("Corrector, corrector puntual y curvas: bien")
+        d.new_adjust_layer("invert", {})
+        d.layers[1].mask = np.full((60, 80), 255, np.uint8)
+        d.composite()
         folder = tempfile.mkdtemp()
         for ext in (".psd", ".png", ".jpg", ".webp", ".ora"):
             pth = os.path.join(folder, "diag" + ext)

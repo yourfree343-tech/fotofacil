@@ -1,5 +1,14 @@
 # Novedades
 
+## 1.1.0
+- **Curvas** (Ctrl+M): curva con puntos que se arrastran, histograma de fondo, curva por canal (rojo, verde, azul) y ajustes rápidos.
+- **Capas de ajuste**: brillo y contraste, niveles, curvas, exposición, tono y saturación, intensidad, temperatura, blanco y negro, sepia, invertir, umbral y posterizar como capas que no tocan los píxeles. Se cambian con doble clic, tienen opacidad y máscara, y se pueden quitar cuando quieras.
+- **Máscaras de capa**: oculta partes de una capa pintando en negro y vuelve a mostrarlas con blanco, sin borrar nada. Se crean mostrando todo, ocultando todo o a partir de la selección; se pueden invertir, desactivar, aplicar o eliminar. Photoshop las abre igual.
+- **Pincel corrector** (J): copia la textura de una zona limpia y la iguala al tono de lo que rodea la zona pintada.
+- **Corrector puntual** (Mayús+J): pinta sobre granos, manchas o cables y desaparecen.
+- **Sobreexponer, subexponer y esponja** (O): aclara, oscurece, satura o desatura pintando, en sombras, medios tonos o luces.
+- **Desenfocar, enfocar y dedo** (R): como pinceles, solo donde pintes.
+
 ## 1.0.1
 - Arreglado: si se cerraba el programa justo mientras buscaba actualizaciones (los primeros segundos), Windows podía cerrarlo con un error.
 

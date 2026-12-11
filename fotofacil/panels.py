@@ -10,6 +10,52 @@ from .document import BLEND_MODES
 THUMB = 38
 
 
+def mask_thumb(layer, doc_w, doc_h, off=False):
+    """Miniatura de la máscara (grises), con la forma del lienzo; tachada si está desactivada."""
+    from . import imageops as ops
+    s = THUMB
+    scale = min(s / doc_w, s / doc_h)
+    tw, th = max(1, round(doc_w * scale)), max(1, round(doc_h * scale))
+    img = QImage(s, s, QImage.Format_ARGB32_Premultiplied)
+    img.fill(Qt.transparent)
+    p = QPainter(img)
+    x0, y0 = (s - tw) // 2, (s - th) // 2
+    p.fillRect(x0, y0, tw, th, QColor("white"))
+    p.setClipRect(x0, y0, tw, th)
+    p.setRenderHint(QPainter.SmoothPixmapTransform)
+    g = ops.gray_image(layer.mask)
+    p.drawImage(QRect(x0 + round(layer.x * scale), y0 + round(layer.y * scale),
+                      max(1, round(g.width() * scale)), max(1, round(g.height() * scale))), g)
+    p.setClipping(False)
+    p.setPen(QPen(QColor(0, 0, 0, 90), 1))
+    p.drawRect(x0, y0, tw - 1, th - 1)
+    if off:
+        p.setPen(QPen(QColor("#e5484d"), 2))
+        p.drawLine(x0 + 3, y0 + 3, x0 + tw - 4, y0 + th - 4)
+        p.drawLine(x0 + tw - 4, y0 + 3, x0 + 3, y0 + th - 4)
+    p.end()
+    return QPixmap.fromImage(img)
+
+
+class Thumb(QLabel):
+    """Miniatura clicable (capa o máscara); el borde marca dónde se pinta."""
+    clicked = Signal()
+
+    def __init__(self, pm, selected, pal):
+        super().__init__()
+        self.setPixmap(pm)
+        self.setFixedSize(THUMB + 4, THUMB + 4)
+        self.setAlignment(Qt.AlignCenter)
+        if selected:
+            self.setStyleSheet(f"border: 2px solid {pal['accent']}; border-radius: 3px;")
+        else:
+            self.setStyleSheet("border: 2px solid transparent;")
+
+    def mousePressEvent(self, e):
+        self.clicked.emit()
+        super().mousePressEvent(e)
+
+
 def layer_thumb(layer, doc_w, doc_h, dark=False):
     """Miniatura de la capa sobre un damero, con la forma del lienzo."""
     s = THUMB
@@ -37,8 +83,9 @@ def layer_thumb(layer, doc_w, doc_h, dark=False):
 
 class LayerRow(QWidget):
     toggled = Signal(int)
+    target = Signal(int, bool)          # capa, ¿máscara?
 
-    def __init__(self, index, layer, pm, pal, active):
+    def __init__(self, index, layer, pm, pal, active, mask_pm=None, on_mask=False):
         super().__init__()
         self.index = index
         h = QHBoxLayout(self)
@@ -50,15 +97,25 @@ class LayerRow(QWidget):
         eye.setToolTip("Mostrar u ocultar la capa")
         eye.setAutoRaise(True)
         eye.clicked.connect(lambda: self.toggled.emit(self.index))
-        th = QLabel()
-        th.setPixmap(pm)
-        th.setFixedSize(THUMB, THUMB)
+        th = Thumb(pm, active and mask_pm is not None and not on_mask, pal)
+        th.setToolTip("Ajuste: doble clic para cambiarlo" if layer.adjust else "Pintar en la capa")
+        th.clicked.connect(lambda: self.target.emit(self.index, False))
+        mth = None
+        if mask_pm is not None:
+            mth = Thumb(mask_pm, active and on_mask, pal)
+            mth.setToolTip("Máscara: clic para pintar en ella (negro oculta, blanco muestra)")
+            mth.clicked.connect(lambda: self.target.emit(self.index, True))
         name = QLabel(layer.name)
         if active:
             name.setStyleSheet("font-weight: 600;")
         if not layer.visible:
             name.setStyleSheet(f"color: {pal['muted']};" + ("font-weight: 600;" if active else ""))
         sub = []
+        if layer.adjust:
+            from . import imageops as ops
+            sub.append("ajuste: " + ops.ADJUST[layer.adjust["key"]][0].lower())
+        if layer.mask is not None and not layer.mask_on:
+            sub.append("máscara desactivada")
         if layer.text:
             sub.append("texto")
         if layer.opacity < 1:
@@ -75,11 +132,15 @@ class LayerRow(QWidget):
             col.addWidget(s)
         h.addWidget(eye)
         h.addWidget(th)
+        if mth is not None:
+            h.addWidget(mth)
         h.addLayout(col, 1)
 
 
 class LayersPanel(QWidget):
     action = Signal(str)          # nueva, duplicar, borrar, combinar, subir, bajar, propiedades…
+    targetChosen = Signal(int, bool)
+    adjustRequested = Signal(str)
 
     def __init__(self, pal):
         super().__init__()
@@ -120,11 +181,22 @@ class LayersPanel(QWidget):
                              ("subir", "up", "Subir la capa"),
                              ("bajar", "down", "Bajar la capa"),
                              ("combinar", "merge_down", "Combinar hacia abajo (Ctrl+E)"),
+                             ("mascara", "mask", "Añadir una máscara a la capa"),
+                             ("ajuste", "adjust", "Nueva capa de ajuste"),
                              ("borrar", "trash", "Eliminar capa")):
             b = QToolButton()
             b.setToolTip(tip)
             b.setIconSize(QSize(18, 18))
-            b.clicked.connect(lambda _=False, k=key: self.action.emit(k))
+            if key == "ajuste":
+                from . import imageops as ops
+                menu = QMenu(b)
+                for k in ops.ADJUST_LAYER_KEYS:
+                    a = menu.addAction(ops.ADJUST[k][0])
+                    a.triggered.connect(lambda _=False, k=k: self.adjustRequested.emit(k))
+                b.setMenu(menu)
+                b.setPopupMode(QToolButton.InstantPopup)
+            else:
+                b.clicked.connect(lambda _=False, k=key: self.action.emit(k))
             self.buttons[key] = (b, ic)
             bar.addWidget(b)
         bar.addStretch()
@@ -156,6 +228,8 @@ class LayersPanel(QWidget):
         self.refresh()
 
     def _thumb(self, layer):
+        if layer.adjust:
+            return icons.pixmap("curves" if layer.adjust["key"] == "curves" else "adjust", self.pal["text"], THUMB - 8)
         key = (id(layer.image), layer.image.cacheKey(), layer.x, layer.y, self.doc.width, self.doc.height,
                self.pal["dark"])
         pm = self._thumbs.get(key)
@@ -163,6 +237,17 @@ class LayersPanel(QWidget):
             pm = layer_thumb(layer, self.doc.width, self.doc.height, self.pal["dark"])
             self._thumbs[key] = pm
         return pm
+
+    def _mask_thumb(self, layer):
+        if layer.mask is None:
+            return None
+        key = ("m", id(layer.mask), layer.x, layer.y, self.doc.width, self.doc.height, layer.mask_on)
+        pm = self._thumbs.get(key)
+        if pm is None:
+            pm = mask_thumb(layer, self.doc.width, self.doc.height, not layer.mask_on)
+            self._thumbs[key] = (pm, layer.mask)      # se guarda la máscara para que su id no se reutilice
+            return pm
+        return pm[0]
 
     def refresh(self):
         self._busy = True
@@ -185,8 +270,10 @@ class LayersPanel(QWidget):
             it = QListWidgetItem()
             it.setSizeHint(QSize(10, THUMB + 8))
             self.list.addItem(it)
-            w = LayerRow(i, l, self._thumb(l), self.pal, i == doc.active)
+            w = LayerRow(i, l, self._thumb(l), self.pal, i == doc.active, self._mask_thumb(l),
+                         i == doc.active and doc.painting_mask())
             w.toggled.connect(self._toggle)
+            w.target.connect(self.targetChosen)
             self.list.setItemWidget(it, w)
         self.list.setCurrentRow(n - 1 - doc.active)
         l = doc.layer
@@ -205,6 +292,7 @@ class LayersPanel(QWidget):
         i = len(self.doc.layers) - 1 - row
         if i != self.doc.active:
             self.doc.active = i
+            self.doc.edit_mask = False
             self.doc.layersChanged.emit()
 
     def _toggle(self, i):
@@ -237,9 +325,22 @@ class LayersPanel(QWidget):
         if not self.doc:
             return
         m = QMenu(self)
-        for key, text in (("propiedades", "Propiedades…"), ("duplicar", "Duplicar"), ("nueva", "Nueva capa"),
-                          (None, None), ("combinar", "Combinar hacia abajo"), ("visibles", "Combinar visibles"),
-                          ("aplanar", "Aplanar imagen"), (None, None), ("borrar", "Eliminar")):
+        l = self.doc.layer
+        items = [("propiedades", "Propiedades…"), ("duplicar", "Duplicar"), ("nueva", "Nueva capa"), (None, None)]
+        if l is not None and l.adjust:
+            items.insert(0, ("ajuste", "Cambiar el ajuste…"))
+        if l is not None and l.mask is None:
+            items += [("mascara", "Añadir máscara"), ("mascara_sel", "Añadir máscara a partir de la selección")]
+        elif l is not None:
+            items += [("editar_mascara", "Pintar en la capa" if self.doc.painting_mask() and not l.adjust
+                       else "Pintar en la máscara"),
+                      ("mascara_on", "Activar la máscara" if not l.mask_on else "Desactivar la máscara"),
+                      ("mascara_invertir", "Invertir la máscara")]
+            if not l.adjust:
+                items += [("mascara_aplicar", "Aplicar la máscara"), ("mascara_borrar", "Eliminar la máscara")]
+        items.append((None, None))
+        for key, text in items + [("combinar", "Combinar hacia abajo"), ("visibles", "Combinar visibles"),
+                          ("aplanar", "Aplanar imagen"), (None, None), ("borrar", "Eliminar")]:
             if key is None:
                 m.addSeparator()
                 continue
