@@ -43,6 +43,13 @@ Python 3.11 + PySide6 + NumPy + OpenCV (headless) + Pillow.
 - Capa de ajuste (`Layer.adjust = {"key", "vals"}`, claves de `imageops.ADJUST_LAYER_KEYS`): imagen vacía del tamaño
   del lienzo y siempre con máscara. `ImageDoc._render_adjust` lee lo ya pintado en el dispositivo del pintor y lo
   reescribe: `render` debe pintar sobre una QImage y recibir `rect` para no recalcular todo.
+- Estilos de capa (`Layer.style`, claves de `imageops.STYLE_DEFAULTS`): se pintan al componer (`_styled_image`, con
+  caché) y salen de los bordes de la capa (`style_pad`). PSD: bloque propio `FFst` (Photoshop no los ve). ORA: la
+  capa ya con estilo para otros programas y `fotofacil-src` con la original.
+- Guías: `doc.guides` [("v"|"h", px)], van en el historial (State) y en el PSD (recurso 1032, Photoshop las lee;
+  para comprobarlo usa `DoJavaScript`, la propiedad Guides por COM devuelve nada).
+- Sujeto / eliminar fondo: `imageops.subject_mask` con `fotofacil/modelos/u2netp.onnx` (U²-Net, Apache 2.0) por
+  `cv2.dnn`, sin onnxruntime. build.py lo añade con `--add-data`.
 - La tabla de ajustes y filtros está en `imageops.ADJUST` (Curvas usa su propio diálogo, `CurvesDialog`).
 - PSD: las máscaras van como en Photoshop (canal -2; comprobado que Photoshop 2025 las abre igual). Las capas de ajuste
   van vacías con un bloque propio `FFaj` (JSON): Photoshop las ve vacías. En ORA, atributos `fotofacil-*`.

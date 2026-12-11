@@ -818,3 +818,328 @@ class ExportDialog(QDialog):
     def _info(self, *_):
         s = self.scale.value() / 100
         self.info.setText(f"{max(1, round(self.ow * s))} × {max(1, round(self.oh * s))} px")
+
+
+
+# ================================================================ estilos de capa
+class LayerStyleDialog(QDialog):
+    """Sombra, resplandor exterior, trazo y superposición de color, con vista previa."""
+    preview = Signal(dict)
+    EFFECTS = [
+        ("shadow", "Sombra paralela", [("color", "Color"), ("opacity", "Opacidad", 0, 100, " %"),
+                                       ("angle", "Ángulo", -180, 180, "°"), ("distance", "Distancia", 0, 200, " px"),
+                                       ("size", "Tamaño", 0, 200, " px")]),
+        ("glow", "Resplandor exterior", [("color", "Color"), ("opacity", "Opacidad", 0, 100, " %"),
+                                         ("size", "Tamaño", 1, 200, " px")]),
+        ("stroke", "Trazo", [("color", "Color"), ("size", "Grosor", 1, 100, " px"),
+                             ("opacity", "Opacidad", 0, 100, " %")]),
+        ("overlay", "Superposición de color", [("color", "Color"), ("opacity", "Opacidad", 0, 100, " %")]),
+    ]
+
+    def __init__(self, parent, style=None):
+        super().__init__(parent)
+        import copy
+        from PySide6.QtWidgets import QGroupBox
+        from . import imageops as ops
+        self.setWindowTitle("Estilo de capa")
+        self.setMinimumWidth(420)
+        self.style_ = copy.deepcopy(ops.STYLE_DEFAULTS)
+        for k, v in (style or {}).items():
+            if k in self.style_:
+                self.style_[k].update(v)
+        lay = QVBoxLayout(self)
+        self.groups = {}
+        self.ctrls = {}
+        for key, title, fields in self.EFFECTS:
+            g = QGroupBox(title)
+            g.setCheckable(True)
+            g.setChecked(bool(self.style_[key]["on"]))
+            g.toggled.connect(self._changed)
+            f = QFormLayout(g)
+            for fd in fields:
+                name = fd[0]
+                if name == "color":
+                    b = ColorButton(self.style_[key]["color"])
+                    b.changed.connect(self._changed)
+                    f.addRow(fd[1], b)
+                    self.ctrls[(key, name)] = b
+                else:
+                    sp = QSpinBox()
+                    sp.setRange(fd[2], fd[3])
+                    sp.setSuffix(fd[4])
+                    sp.setValue(int(self.style_[key][name]))
+                    sp.valueChanged.connect(self._changed)
+                    f.addRow(fd[1], sp)
+                    self.ctrls[(key, name)] = sp
+            lay.addWidget(g)
+            self.groups[key] = g
+        bottom = QHBoxLayout()
+        self.show_preview = QCheckBox("Vista previa")
+        self.show_preview.setChecked(True)
+        self.show_preview.toggled.connect(self._changed)
+        bottom.addWidget(self.show_preview)
+        bottom.addStretch()
+        lay.addLayout(bottom)
+        lay.addWidget(_buttons(self))
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(120)
+        self._timer.timeout.connect(lambda: self.preview.emit(self.values() if self.show_preview.isChecked() else {}))
+
+    def _changed(self, *_):
+        self._timer.start()
+
+    def start(self):
+        self._timer.start(10)
+
+    def values(self):
+        out = {}
+        for key, _t, fields in self.EFFECTS:
+            d = {"on": self.groups[key].isChecked()}
+            for fd in fields:
+                c = self.ctrls[(key, fd[0])]
+                d[fd[0]] = c.color.name() if fd[0] == "color" else c.value()
+            out[key] = d
+        return out
+
+
+# ================================================================ rango de color
+class _PickLabel(QLabel):
+    picked = Signal(int, int)
+
+    def mousePressEvent(self, e):
+        pm = self.pixmap()
+        if pm is None or pm.isNull():
+            return
+        x0 = (self.width() - pm.width()) // 2
+        y0 = (self.height() - pm.height()) // 2
+        x, y = int(e.position().x()) - x0, int(e.position().y()) - y0
+        if 0 <= x < pm.width() and 0 <= y < pm.height():
+            self.picked.emit(x, y)
+
+
+class ColorRangeDialog(QDialog):
+    """Selecciona los píxeles de un color (clic en la miniatura para elegirlo) con una tolerancia suave."""
+
+    def __init__(self, parent, rgba, color):
+        super().__init__(parent)
+        import cv2
+        import numpy as np
+        self.setWindowTitle("Rango de color")
+        h, w = rgba.shape[:2]
+        sc = min(1.0, 380 / max(w, h))
+        self.small = cv2.resize(rgba, (max(1, round(w * sc)), max(1, round(h * sc))), interpolation=cv2.INTER_AREA)
+        self.color = QColor(color)
+        lay = QVBoxLayout(self)
+        top = QFormLayout()
+        row = QHBoxLayout()
+        self.color_btn = ColorButton(self.color)
+        self.color_btn.changed.connect(self._set_color)
+        row.addWidget(self.color_btn)
+        hint = QLabel("o haz clic en la imagen")
+        hint.setObjectName("muted")
+        row.addWidget(hint)
+        row.addStretch()
+        top.addRow("Color", row)
+        self.fuzz = QSlider(Qt.Horizontal)
+        self.fuzz.setRange(1, 200)
+        self.fuzz.setValue(40)
+        self.fuzz.valueChanged.connect(self._update)
+        top.addRow("Tolerancia", self.fuzz)
+        self.mode = QComboBox()
+        self.mode.addItem("Nueva selección", "new")
+        self.mode.addItem("Añadir a la selección", "add")
+        self.mode.addItem("Restar de la selección", "sub")
+        top.addRow("Modo", self.mode)
+        self.view = QComboBox()
+        self.view.addItem("Ver la selección", "mask")
+        self.view.addItem("Ver la imagen", "image")
+        self.view.currentIndexChanged.connect(self._update)
+        top.addRow("Vista", self.view)
+        lay.addLayout(top)
+        self.label = _PickLabel()
+        self.label.setMinimumSize(390, 390)
+        self.label.setAlignment(Qt.AlignCenter)
+        self.label.picked.connect(self._pick)
+        lay.addWidget(self.label, 1)
+        lay.addWidget(_buttons(self, "Seleccionar"))
+        self._np = np
+        self._update()
+
+    def _set_color(self, c):
+        self.color = QColor(c)
+        self._update()
+
+    def _pick(self, x, y):
+        r, g, b = (int(v) for v in self.small[y, x, :3])
+        self.color = QColor(r, g, b)
+        self.color_btn.set_color(self.color)
+        self._update()
+
+    def _update(self, *_):
+        from . import imageops as ops
+        np = self._np
+        if self.view.currentData() == "mask":
+            m = ops.color_range(self.small, self.rgb(), self.fuzz.value())
+            arr = np.dstack([m, m, m, np.full_like(m, 255)])
+        else:
+            arr = self.small
+        from PySide6.QtGui import QPixmap
+        self.label.setPixmap(QPixmap.fromImage(ops.from_rgba(arr)))
+
+    def rgb(self):
+        return (self.color.red(), self.color.green(), self.color.blue())
+
+    def values(self):
+        return {"color": self.rgb(), "fuzziness": self.fuzz.value(), "mode": self.mode.currentData()}
+
+
+# ================================================================ licuar
+class _LiquifyView(QWidget):
+    def __init__(self, dlg):
+        super().__init__()
+        self.dlg = dlg
+        self.setMouseTracking(True)
+        self.last = None
+        self.mouse = None
+
+    def _origin(self):
+        pm = self.dlg.preview_img
+        return (self.width() - pm.width()) // 2, (self.height() - pm.height()) // 2
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        x0, y0 = self._origin()
+        p.drawImage(x0, y0, self.dlg.preview_img)
+        if self.mouse is not None:
+            r = self.dlg.size.value() / 2
+            p.setRenderHint(QPainter.Antialiasing)
+            p.setPen(QPen(QColor(0, 0, 0, 160), 1.5))
+            p.drawEllipse(self.mouse, r, r)
+            p.setPen(QPen(QColor(255, 255, 255, 220), 0.8))
+            p.drawEllipse(self.mouse, r, r)
+        p.end()
+
+    def _img_pos(self, pos):
+        x0, y0 = self._origin()
+        return pos.x() - x0, pos.y() - y0
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self.last = self._img_pos(e.position())
+            self.dlg.stroke(self.last, (0.0, 0.0))
+            self.dlg.timer.start()
+
+    def mouseMoveEvent(self, e):
+        self.mouse = e.position()
+        if self.last is not None:
+            cur = self._img_pos(e.position())
+            self.dlg.stroke(cur, (cur[0] - self.last[0], cur[1] - self.last[1]))
+            self.last = cur
+        self.update()
+
+    def mouseReleaseEvent(self, e):
+        self.last = None
+        self.dlg.timer.stop()
+
+    def leaveEvent(self, e):
+        self.mouse = None
+        self.update()
+
+
+class LiquifyDialog(QDialog):
+    """Licuar: empujar, engordar, encoger y reconstruir pintando sobre una vista previa reducida."""
+    TOOLS = [("push", "Empujar"), ("bloat", "Engordar"), ("pucker", "Encoger"), ("restore", "Reconstruir")]
+
+    def __init__(self, parent, image):
+        super().__init__(parent)
+        import cv2
+        import numpy as np
+        from . import imageops as ops
+        self.setWindowTitle("Licuar")
+        self.np, self.cv2, self.ops = np, cv2, ops
+        full = ops.to_premul(image)
+        h, w = full.shape[:2]
+        self.scale = min(1.0, 900 / w, 620 / h)
+        self.base = cv2.resize(full, (max(1, round(w * self.scale)), max(1, round(h * self.scale))),
+                               interpolation=cv2.INTER_AREA) if self.scale < 1 else full
+        ph, pw = self.base.shape[:2]
+        self.dx = np.zeros((ph, pw), np.float32)
+        self.dy = np.zeros((ph, pw), np.float32)
+        self.preview_img = self._to_qimage(self.base)
+        lay = QVBoxLayout(self)
+        bar = QHBoxLayout()
+        self.tool = QButtonGroup(self)
+        for i, (k, t) in enumerate(self.TOOLS):
+            b = QPushButton(t)
+            b.setCheckable(True)
+            b.setChecked(i == 0)
+            self.tool.addButton(b, i)
+            bar.addWidget(b)
+        bar.addSpacing(16)
+        bar.addWidget(QLabel("Tamaño"))
+        self.size = QSpinBox()
+        self.size.setRange(5, 600)
+        self.size.setValue(80)
+        self.size.setSuffix(" px")
+        bar.addWidget(self.size)
+        bar.addWidget(QLabel("Presión"))
+        self.pressure = QSpinBox()
+        self.pressure.setRange(1, 100)
+        self.pressure.setValue(50)
+        self.pressure.setSuffix(" %")
+        bar.addWidget(self.pressure)
+        bar.addStretch()
+        reset = QPushButton("Restablecer todo")
+        reset.clicked.connect(self.reset)
+        bar.addWidget(reset)
+        lay.addLayout(bar)
+        self.view = _LiquifyView(self)
+        self.view.setMinimumSize(pw + 2, ph + 2)
+        lay.addWidget(self.view, 1)
+        note = QLabel("Pinta sobre la imagen. Engordar y encoger actúan mientras mantienes pulsado el ratón.")
+        note.setObjectName("muted")
+        lay.addWidget(note)
+        lay.addWidget(_buttons(self, "Aplicar"))
+        self.timer = QTimer(self)
+        self.timer.setInterval(40)
+        self.timer.timeout.connect(self._hold)
+
+    def _to_qimage(self, arr):
+        return self.ops.from_premul(arr)
+
+    def mode(self):
+        return self.TOOLS[self.tool.checkedId()][0]
+
+    def stroke(self, pos, vel):
+        r = self.size.value() / 2
+        m = self.mode()
+        if m == "push" and vel == (0.0, 0.0):
+            return
+        self.ops.liquify_brush(self.dx, self.dy, pos[0], pos[1], r, m, self.pressure.value() / 100,
+                               vel[0], vel[1])
+        self._refresh()
+
+    def _hold(self):
+        if self.view.last is not None and self.mode() != "push":
+            self.stroke(self.view.last, (0.0, 0.0))
+
+    def _refresh(self):
+        self.preview_img = self._to_qimage(self.ops.liquify_apply(self.base, self.dx, self.dy))
+        self.view.update()
+
+    def reset(self):
+        self.dx[:] = 0
+        self.dy[:] = 0
+        self._refresh()
+
+    def field(self, w, h):
+        """Campo de desplazamiento a tamaño completo (w × h)."""
+        if self.scale >= 1:
+            return self.dx, self.dy
+        k = 1 / self.scale
+        return (self.cv2.resize(self.dx, (w, h), interpolation=self.cv2.INTER_LINEAR) * k,
+                self.cv2.resize(self.dy, (w, h), interpolation=self.cv2.INTER_LINEAR) * k)
+
+    def changed(self):
+        return bool(self.np.abs(self.dx).max() > 0.01 or self.np.abs(self.dy).max() > 0.01)

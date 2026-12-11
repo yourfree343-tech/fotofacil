@@ -15,8 +15,9 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox,
 from . import APP_NAME, SETTINGS, __publisher__, __version__, fileio, icons, theme
 from . import imageops as ops
 from .canvas import PAINT_TOOLS, TOOL_NAMES, Canvas
-from .dialogs import (AdjustDialog, CanvasSizeDialog, CurvesDialog, ExportDialog, ImageSizeDialog,
-                      LayerPropsDialog, NewImageDialog, TextDialog, TransformDialog, render_text)
+from .dialogs import (AdjustDialog, CanvasSizeDialog, ColorRangeDialog, CurvesDialog, ExportDialog,
+                      ImageSizeDialog, LayerPropsDialog, LayerStyleDialog, LiquifyDialog, NewImageDialog,
+                      TextDialog, TransformDialog, render_text)
 from .document import ImageDoc, Layer, new_image
 from .icon import make_icon, make_pixmap
 from .panels import ColorWell, HistoryPanel, LayersPanel
@@ -30,7 +31,7 @@ TOOLS = [  # clave, icono, atajo
     None,
     ("brush", "brush", "B"), ("eraser", "eraser", "E"), ("clone", "clone", "S"), ("heal", "heal", "J"),
     ("spot", "spot", "Shift+J"), ("tone", "dodge", "O"), ("focus", "focus_drop", "R"), ("bucket", "bucket", "G"),
-    ("gradient", "gradient", "Shift+G"), ("shape", "shape", "U"), ("text", "text", "T"),
+    ("gradient", "gradient", "Shift+G"), ("shape", "shape", "U"), ("text", "text", "T"), ("pen", "pen", "P"),
     None,
     ("hand", "hand", "H"), ("zoom", "zoom", "Z"),
 ]
@@ -51,7 +52,7 @@ DEFAULT_OPTS = {
     "bucket": {"tolerance": 32, "contiguous": True, "sample_all": False, "opacity": 100},
     "gradient": {"type": "linear", "colors": "fg_bg", "opacity": 100, "reverse": False},
     "shape": {"kind": "rect", "fill": True, "stroke": False, "width": 6, "radius": 24, "opacity": 100},
-    "text": {}, "hand": {}, "zoom": {},
+    "text": {}, "hand": {}, "zoom": {}, "pen": {"width": 3},
 }
 
 HINTS = {
@@ -72,6 +73,7 @@ HINTS = {
     "gradient": "Arrastra para trazar el degradado · Mayús: ángulos de 45°",
     "shape": "Arrastra para dibujar · Mayús: cuadrado, círculo o líneas a 45° · relleno = color principal",
     "bucket": "Clic para rellenar con el color principal",
+    "pen": "Clic: punto · arrastrar: curva · clic en el primer punto: cerrar · Enter: selección · Esc: borrar",
 }
 
 
@@ -95,6 +97,8 @@ class MainWindow(QMainWindow):
         self.opts = self._load_opts()
         self.fg = QColor(self.settings.value("color/fg", "#000000"))
         self.bg = QColor(self.settings.value("color/bg", "#ffffff"))
+        self.view = {k: self.settings.value(f"view/{k}", d) in (True, "true")
+                     for k, d in (("rulers", False), ("guides", True), ("snap", True))}
         self.tool = self.settings.value("tool", "brush")
         if self.tool not in DEFAULT_OPTS:
             self.tool = "brush"
@@ -437,6 +441,10 @@ class MainWindow(QMainWindow):
         mm.addSeparator()
         mm.addAction(A("Aplicar la máscara", lambda: self.layer_action("mascara_aplicar")))
         mm.addAction(A("Eliminar la máscara", lambda: self.layer_action("mascara_borrar")))
+        m.addAction(A("Estilo de capa…", self.layer_style, tip="Sombra, resplandor, trazo y color"))
+        m.addAction(A("Quitar el estilo de capa", self.clear_layer_style))
+        m.addAction(A("Eliminar fondo", self.remove_background,
+                      tip="Oculta el fondo con una máscara (calculado en este PC, sin internet)"))
         m.addSeparator()
         m.addAction(A("Propiedades de la capa…", lambda: self.layer_action("propiedades")))
         m.addAction(A("Transformar capa…", self.transform_layer, "Ctrl+T"))
@@ -460,6 +468,8 @@ class MainWindow(QMainWindow):
         m.addAction(A("Deseleccionar", self.deselect, "Ctrl+D"))
         m.addAction(A("Invertir", self.invert_selection, "Ctrl+Shift+I"))
         m.addAction(A("Seleccionar el contenido de la capa", self.select_layer_pixels))
+        m.addAction(A("Sujeto", self.select_subject, tip="Selecciona la persona u objeto principal de la foto"))
+        m.addAction(A("Rango de color…", self.color_range))
         m.addSeparator()
         m.addAction(A("Calar (bordes suaves)…", lambda: self.modify_selection("feather"), "Shift+F6"))
         m.addAction(A("Expandir…", lambda: self.modify_selection("grow")))
@@ -475,6 +485,8 @@ class MainWindow(QMainWindow):
                 m.addSeparator()
                 continue
             m.addAction(A(text, lambda k=key: self.adjust(k)))
+        m.addSeparator()
+        m.addAction(A("Licuar…", self.liquify, "Ctrl+Shift+X"))
         # ----- Ver
         m = mb.addMenu("&Ver")
         self.a_zin = A("Acercar", lambda: self.canvas.zoom_step(1), "Ctrl++", icon="zoom_in")
@@ -485,6 +497,18 @@ class MainWindow(QMainWindow):
         self.addAction(za)
         for a in (self.a_zin, self.a_zout, self.a_fit, self.a_100):
             m.addAction(a)
+        m.addSeparator()
+        self.view_actions = {}
+        for key, text, sc in (("rulers", "Reglas", "Ctrl+R"), ("guides", "Mostrar las guías", "Ctrl+;"),
+                              ("snap", "Ajustar a guías y bordes", "Ctrl+Shift+;")):
+            a = QAction(text, self, checkable=True)
+            a.setShortcut(QKeySequence(sc))
+            a.setChecked(self.view[key])
+            a.toggled.connect(lambda v, k=key: self.set_view(k, v))
+            m.addAction(a)
+            self.view_actions[key] = a
+        m.addAction(A("Nueva guía…", self.new_guide))
+        m.addAction(A("Borrar las guías", self.clear_guides))
         m.addSeparator()
         m.addAction(self.layer_dock.toggleViewAction())
         m.addAction(self.hist_dock.toggleViewAction())
@@ -709,6 +733,22 @@ class MainWindow(QMainWindow):
             check("stroke", "Contorno (color secundario)")
             spin("width", "Grosor", 1, 500, " px")
             spin("opacity", "Opacidad", 1, 100, " %")
+        elif key == "pen":
+            for text, slot in (("Hacer selección", self.path_selection), ("Rellenar", lambda: self.path_paint(False)),
+                               ("Contornear", lambda: self.path_paint(True))):
+                b = QPushButton(text)
+                b.clicked.connect(slot)
+                tb.addWidget(b)
+                sp = QWidget()
+                sp.setFixedWidth(6)
+                tb.addWidget(sp)
+            spin("width", "Grosor del contorno", 1, 200, " px")
+            b = QPushButton("Borrar trazado")
+            b.clicked.connect(lambda: self.canvas and self.canvas.clear_path())
+            tb.addWidget(b)
+            sp = QWidget()
+            sp.setFixedWidth(10)
+            tb.addWidget(sp)
         elif key == "crop":
             combo("ratio", "Proporción", [(None, "Libre"), ("original", "Original"), (1.0, "1:1"), (4 / 3, "4:3"),
                                           (3 / 4, "3:4"), (3 / 2, "3:2"), (16 / 9, "16:9"), (9 / 16, "9:16")])
@@ -788,6 +828,7 @@ class MainWindow(QMainWindow):
     # ================================================================ pestañas y estado
     def add_doc(self, doc):
         c = Canvas(doc, self.opts, self.colors, self.pal)
+        c.view = self.view
         c.set_tool(self.tool)
         c.message.connect(lambda m: self.statusBar().showMessage(m, 6000))
         c.cursorInfo.connect(self.status_pos.setText)
@@ -1264,6 +1305,156 @@ class MainWindow(QMainWindow):
     # ================================================================ ajustes y filtros
     ADJUST = ops.ADJUST
 
+    # ================================================================ 1.2: vista, pluma, estilos, sujeto, licuar
+    def set_view(self, key, on):
+        self.view[key] = on
+        self.settings.setValue(f"view/{key}", on)
+        for c in self.canvases():
+            c.update()
+
+    def new_guide(self):
+        d = self.doc
+        items = ["Vertical", "Horizontal"]
+        o, ok = QInputDialog.getItem(self, "Nueva guía", "Orientación:", items, 0, False)
+        if not ok:
+            return
+        lim = d.width if o == "Vertical" else d.height
+        v, ok = QInputDialog.getInt(self, "Nueva guía", "Posición (px):", lim // 2, 0, lim)
+        if not ok:
+            return
+        d.guides.append(("v" if o == "Vertical" else "h", v))
+        if not self.view["guides"]:
+            self.view_actions["guides"].setChecked(True)
+        d.commit("Nueva guía")
+
+    def clear_guides(self):
+        d = self.doc
+        if d.guides:
+            d.guides = []
+            d.commit("Borrar guías")
+
+    def path_selection(self):
+        c = self.canvas
+        if c and c.path_to_selection():
+            c.clear_path()
+
+    def path_paint(self, stroke):
+        c = self.canvas
+        if c:
+            c.path_paint(stroke, self.opts["pen"]["width"])
+
+    def layer_style(self):
+        d = self.doc
+        l = d.layer
+        if l.adjust:
+            self.statusBar().showMessage("Las capas de ajuste no tienen estilo.", 4000)
+            return
+        old = l.style
+        dlg = LayerStyleDialog(self, old)
+
+        def preview(st):
+            l.style = st or old
+            if not st:
+                l.style = None
+            d.composite()
+        dlg.preview.connect(preview)
+        dlg.start()
+        if dlg.exec() == QDialog.Accepted:
+            st = dlg.values()
+            l.style = st if ops.style_active(st) else None
+            d.commit("Estilo de capa")
+        else:
+            l.style = old
+            d.composite()
+
+    def clear_layer_style(self):
+        d = self.doc
+        if d.layer.style:
+            d.layer.style = None
+            d.commit("Quitar estilo de capa")
+
+    def _subject(self, rgba):
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            return ops.subject_mask(rgba)
+        except Exception as e:
+            QMessageBox.warning(self, APP, f"No se pudo detectar el sujeto:\n{e}")
+            return None
+        finally:
+            QApplication.restoreOverrideCursor()
+
+    def select_subject(self):
+        d = self.doc
+        m = self._subject(ops.to_rgba(d.flattened()))
+        if m is None:
+            return
+        if not (m > 127).any():
+            self.statusBar().showMessage("No se ha encontrado ningún sujeto claro en la imagen.", 5000)
+            return
+        d.set_selection(m)
+        d.commit("Seleccionar sujeto")
+
+    def remove_background(self):
+        d = self.doc
+        l = d.layer
+        if l.adjust or not l.visible:
+            self.statusBar().showMessage("Elige una capa con la foto (visible).", 4000)
+            return
+        m = self._subject(ops.to_rgba(l.image))
+        if m is None:
+            return
+        if not (m > 127).any():
+            self.statusBar().showMessage("No se ha encontrado ningún sujeto claro en la capa.", 5000)
+            return
+        l.mask = m if l.mask is None else np.minimum(l.mask, m)
+        l.mask_on = True
+        d.edit_mask = True
+        d.commit("Eliminar fondo")
+        self.statusBar().showMessage("Fondo ocultado con una máscara: píntala de blanco o negro para retocar el borde.",
+                                     8000)
+
+    def color_range(self):
+        d = self.doc
+        rgba = ops.to_rgba(d.flattened())
+        dlg = ColorRangeDialog(self, rgba, self.fg)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        v = dlg.values()
+        m = ops.color_range(rgba, v["color"], v["fuzziness"])
+        old = d.selection
+        if v["mode"] == "add" and old is not None:
+            m = np.maximum(old, m)
+        elif v["mode"] == "sub" and old is not None:
+            m = np.minimum(old, 255 - m)
+        elif v["mode"] == "sub":
+            return
+        if not (m > 0).any():
+            self.statusBar().showMessage("Ningún píxel tiene ese color: sube la tolerancia.", 5000)
+            return
+        d.set_selection(m)
+        d.commit("Rango de color")
+
+    def liquify(self):
+        d = self.doc
+        l = d.layer
+        if l.adjust or not l.visible:
+            self.statusBar().showMessage("Elige una capa con píxeles (visible).", 4000)
+            return
+        dlg = LiquifyDialog(self, l.image)
+        if dlg.exec() != QDialog.Accepted or not dlg.changed():
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            w_, h_ = l.image.width(), l.image.height()
+            fx, fy = dlg.field(w_, h_)
+            l.image = ops.from_premul(ops.liquify_apply(ops.to_premul(l.image), fx, fy))
+            if l.mask is not None:
+                l.mask = np.ascontiguousarray(ops.liquify_apply(l.mask, fx, fy))
+            l.text = None
+        finally:
+            QApplication.restoreOverrideCursor()
+        d.commit("Licuar")
+
     def _adjust_dialog(self, key, values=None, rgba=None):
         title, _func, params = ops.ADJUST[key]
         if params == "curves":
@@ -1547,6 +1738,8 @@ class MainWindow(QMainWindow):
                 else:
                     l.mask = None
                 d.commit("Eliminar máscara")
+        elif key == "estilo":
+            self.layer_style()
         elif key == "ajuste" and l.adjust:
             self._edit_adjust(d.active)
         elif key == "propiedades":
@@ -1628,6 +1821,8 @@ class MainWindow(QMainWindow):
         rows += [("", ""), ("Pincel", ""), ("Tamaño más pequeño / grande", "[  /  ]"),
                  ("Línea recta desde el último punto", "Mayús + clic"), ("Tomar un color", "Alt + clic"),
                  ("Origen del tampón o del corrector", "Alt + clic"), ("Curvas", "Ctrl+M"),
+                 ("Reglas / guías / ajustar", "Ctrl+R  /  Ctrl+;  /  Ctrl+Mayús+;"),
+                 ("Nueva guía", "Arrastrar desde una regla"), ("Licuar", "Ctrl+Mayús+X"),
                  ("Intercambiar colores / por defecto", "X  /  D"), ("", ""), ("Vista", ""),
                  ("Moverse por la imagen", "Barra espaciadora + arrastrar"), ("Zoom", "Ctrl + rueda"),
                  ("Ajustar / 100 %", "Ctrl+0  /  Ctrl+1"), ("", ""), ("Selección y capas", ""),

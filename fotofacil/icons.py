@@ -72,6 +72,8 @@ ICONS.update({
     "focus_drop": '<path d="M12 3s6 6.6 6 11a6 6 0 0 1-12 0c0-4.4 6-11 6-11z"/>',
     "mask": '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="12" cy="12" r="4.5" fill="currentColor"/>',
     "curves": '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M6 18c4 0 4-12 12-12"/>',
+    "pen": '<path d="M12 19l7-7 3 3-7 7-3-3z"/><path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z"/><path d="M2 2l7.6 7.6"/><circle cx="11" cy="11" r="2"/>',
+    "fx": '<path d="M10 4H8a2 2 0 0 0-2 2v14M3 11h6"/><path d="m13 10 7 9M20 10l-7 9"/>',
     "plus": '<path d="M12 5v14M5 12h14"/>',
     "copy": '<rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/>',
     "trash": '<path d="M4 7h16M10 11v6M14 11v6M5 7l1 12a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/>',

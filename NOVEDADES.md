@@ -1,5 +1,13 @@
 # Novedades
 
+## 1.2.0
+- **Eliminar fondo** (Capa) y **seleccionar sujeto** (Selección): detectan la persona u objeto principal de la foto en tu PC, sin internet. El fondo se oculta con una máscara, así que puedes retocar el borde pintando.
+- **Estilos de capa**: sombra paralela, resplandor exterior, trazo y superposición de color, con vista previa. Ideal para textos y logos.
+- **Rango de color** (Selección): selecciona todos los píxeles de un color, con tolerancia; el color se elige haciendo clic en la imagen.
+- **Reglas y guías** (Ver): arrastra desde una regla para crear una guía; la selección, el recorte, las formas y las capas se ajustan a las guías y a los bordes. Las guías se guardan en el PSD y Photoshop las lee.
+- **Licuar** (Filtro, Ctrl+Mayús+X): empujar, engordar, encoger y reconstruir pintando.
+- **Pluma** (P): trazados con curvas para hacer selecciones precisas, rellenar o contornear.
+
 ## 1.1.0
 - **Curvas** (Ctrl+M): curva con puntos que se arrastran, histograma de fondo, curva por canal (rojo, verde, azul) y ajustes rápidos.
 - **Capas de ajuste**: brillo y contraste, niveles, curvas, exposición, tono y saturación, intensidad, temperatura, blanco y negro, sepia, invertir, umbral y posterizar como capas que no tocan los píxeles. Se cambian con doble clic, tienen opacidad y máscara, y se pueden quitar cuando quieras.

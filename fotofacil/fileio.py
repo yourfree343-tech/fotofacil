@@ -128,9 +128,16 @@ def write_ora(doc):
                 # otras aplicaciones ven una capa vacía; FotoFácil recupera el ajuste
                 z.writestr(src, png_bytes(new_image(1, 1)))
                 extra["fotofacil-adjust"] = json.dumps(l.adjust)
-            elif l.mask is not None:
-                # otras aplicaciones ven la capa ya recortada por la máscara; FotoFácil, la capa y su máscara
-                z.writestr(src, png_bytes(ops.apply_mask(l.image, l.mask) if l.mask_on else l.image))
+            elif l.mask is not None or ops.style_active(l.style):
+                # otras aplicaciones ven la capa ya acabada (máscara y estilo); FotoFácil, la capa original
+                shown = ops.apply_mask(l.image, l.mask) if (l.mask is not None and l.mask_on) else l.image
+                pad = 0
+                if ops.style_active(l.style):
+                    arr, pad = ops.apply_style(ops.to_premul(shown), l.style)
+                    shown = ops.from_premul(arr)
+                    extra["fotofacil-style"] = json.dumps(l.style)
+                    extra["fotofacil-pad"] = str(pad)
+                z.writestr(src, png_bytes(shown))
                 z.writestr(f"data/capa{i}-original.png", png_bytes(l.image))
                 extra["fotofacil-src"] = f"data/capa{i}-original.png"
             else:
@@ -139,8 +146,9 @@ def write_ora(doc):
                 z.writestr(f"data/capa{i}-mascara.png", png_bytes(ops.gray_image(l.mask)))
                 extra["fotofacil-mask"] = f"data/capa{i}-mascara.png"
                 extra["fotofacil-mask-on"] = "1" if l.mask_on else "0"
-            ET.SubElement(stack, "layer", name=l.name, src=src, x=str(l.x if not l.adjust else 0),
-                          y=str(l.y if not l.adjust else 0),
+            pad = int(extra.get("fotofacil-pad", 0))
+            ET.SubElement(stack, "layer", name=l.name, src=src, x=str(l.x - pad if not l.adjust else 0),
+                          y=str(l.y - pad if not l.adjust else 0),
                           opacity=f"{l.opacity:.3f}", visibility="visible" if l.visible else "hidden",
                           **{"composite-op": ORA_KEY.get(l.blend, "svg:src-over")}, **extra)
         z.writestr("stack.xml", ET.tostring(root, encoding="utf-8", xml_declaration=True))
@@ -168,7 +176,14 @@ def read_ora(data, name):
             if el.tag == "stack":
                 walk(el, x, y, not vis)
             elif el.tag == "layer" and el.get("src"):
-                adjust = mask = None
+                adjust = mask = style = None
+                if el.get("fotofacil-src"):
+                    pad = int(el.get("fotofacil-pad", 0) or 0)
+                    x, y = x + pad, y + pad
+                    try:
+                        style = json.loads(el.get("fotofacil-style")) if el.get("fotofacil-style") else None
+                    except Exception:
+                        style = None
                 src = el.get("fotofacil-src") or el.get("src")
                 if el.get("fotofacil-adjust"):
                     try:
@@ -191,7 +206,8 @@ def read_ora(data, name):
                 layers.append(Layer(el.get("name") or "Capa", img, x, y, vis,
                                     float(el.get("opacity", 1)),
                                     ORA_TO_MODE.get(el.get("composite-op", "svg:src-over"), "normal"),
-                                    mask=mask, mask_on=el.get("fotofacil-mask-on", "1") != "0", adjust=adjust))
+                                    mask=mask, mask_on=el.get("fotofacil-mask-on", "1") != "0", adjust=adjust,
+                                    style=style))
     walk(root.find("stack"))
     if layers:
         doc.layers = list(reversed(layers))
@@ -244,10 +260,11 @@ def write_psd(doc):
         flags = 0x08 | (0x02 if not l.visible else 0)
         rec += b"8BIM" + PSD_KEY.get(l.blend, "norm").encode() + struct.pack(">BBBB", round(l.opacity * 255), 0, flags, 0)
         extra = mask_data + struct.pack(">I", 0) + _pascal(l.name) + _luni(l.name)
-        if l.adjust:
-            js = json.dumps(l.adjust).encode("utf-8")
-            js += b" " * (-len(js) % 4)
-            extra += b"8BIMFFaj" + struct.pack(">I", len(js)) + js
+        for key, val in ((b"FFaj", l.adjust), (b"FFst", l.style if ops.style_active(l.style) else None)):
+            if val:
+                js = json.dumps(val).encode("utf-8")
+                js += b" " * (-len(js) % 4)
+                extra += b"8BIM" + key + struct.pack(">I", len(js)) + js
         rec += struct.pack(">I", len(extra)) + extra
         records.append(rec)
         chans.append(b"".join(struct.pack(">H", 0) + pl for pl in planes))
@@ -257,7 +274,13 @@ def write_psd(doc):
     flat = ops.to_rgba(doc.flattened())
     merged = struct.pack(">H", 0) + b"".join(np.ascontiguousarray(flat[..., c]).tobytes() for c in (0, 1, 2, 3))
     header = b"8BPS" + struct.pack(">H6sHIIHH", 1, b"\0" * 6, 4, H, W, 8, 3)
-    return (header + struct.pack(">I", 0) + struct.pack(">I", 0)
+    resources = b""
+    if doc.guides:                              # recurso 1032 de Photoshop: guías y cuadrícula
+        g = struct.pack(">IIII", 1, 576, 576, len(doc.guides))
+        g += b"".join(struct.pack(">iB", int(round(v * 32)), 0 if o == "v" else 1) for o, v in doc.guides)
+        g += b"\0" * (len(g) % 2)
+        resources = b"8BIM" + struct.pack(">H", 1032) + b"\0\0" + struct.pack(">I", len(g)) + g
+    return (header + struct.pack(">I", 0) + struct.pack(">I", len(resources)) + resources
             + struct.pack(">I", len(lmi)) + lmi + merged)
 
 
@@ -321,7 +344,7 @@ def _psd_layers(data):
         p += 1 + n
         p += -(1 + n) % 4
         divider = 0
-        adjust = None
+        adjust = style = None
         while p + 12 <= end:
             sig2, k2, ln = struct.unpack_from(">4s4sI", data, p)
             p += 12
@@ -332,6 +355,11 @@ def _psd_layers(data):
                 name = data[p + 4:p + 4 + nc * 2].decode("utf-16-be", "replace").rstrip("\0")
             elif k2 in (b"lsct", b"lsdk"):
                 divider = struct.unpack_from(">I", data, p)[0]
+            elif k2 == b"FFst":
+                try:
+                    style = json.loads(data[p:p + ln].decode("utf-8"))
+                except Exception:
+                    style = None
             elif k2 == b"FFaj":
                 try:
                     adjust = json.loads(data[p:p + ln].decode("utf-8"))
@@ -344,7 +372,7 @@ def _psd_layers(data):
         recs.append(dict(name=name, opacity=opacity / 255, blend=PSD_TO_MODE.get(key.decode("latin-1"), "normal"),
                          visible=not (flags & 0x02), rect=(left, top, right - left, bottom - top),
                          divider=divider, chans=chans, mask_rect=mask_rect, mask_default=mask_default,
-                         mask_off=bool(mask_flags & 0x02), adjust=adjust))
+                         mask_off=bool(mask_flags & 0x02), adjust=adjust, style=style))
     # datos de los canales, en el mismo orden
     for r in recs:
         x, y, w, h = r["rect"]
@@ -425,7 +453,8 @@ def read_psd(data, name):
         elif rec.get("adjust"):
             mask = np.full((H, W), 255, np.uint8)
         layers.insert(0, Layer(rec["name"] or "Capa", img, x, y, rec["visible"] and all(groups), rec["opacity"],
-                               rec["blend"], mask=mask, mask_on=not rec["mask_off"], adjust=rec.get("adjust")))
+                               rec["blend"], mask=mask, mask_on=not rec["mask_off"], adjust=rec.get("adjust"),
+                               style=rec.get("style")))
     if not layers and im is not None:
         im.seek(0)
         layers = [Layer("Fondo", ops.from_rgba(np.asarray(im.convert("RGBA"))))]
@@ -433,5 +462,34 @@ def read_psd(data, name):
         raise OpenError("Este PSD no tiene capas que FotoFácil pueda leer.")
     doc.layers = layers
     doc.active = len(layers) - 1
+    doc.guides = _psd_guides(data)
     doc.composite()
     return doc
+
+
+def _psd_guides(data):
+    """Guías del recurso 1032 de un PSD (lista de ("v" | "h", píxeles))."""
+    try:
+        o = 26
+        o += 4 + struct.unpack_from(">I", data, o)[0]
+        end = o + 4 + struct.unpack_from(">I", data, o)[0]
+        o += 4
+        while o + 12 <= end:
+            if data[o:o + 4] != b"8BIM":
+                break
+            rid = struct.unpack_from(">H", data, o + 4)[0]
+            n = data[o + 6]
+            o += 6 + 1 + n + ((1 + n) % 2)
+            size = struct.unpack_from(">I", data, o)[0]
+            o += 4
+            if rid == 1032:
+                count = struct.unpack_from(">I", data, o + 12)[0]
+                out = []
+                for i in range(count):
+                    loc, dr = struct.unpack_from(">iB", data, o + 16 + i * 5)
+                    out.append(("v" if dr == 0 else "h", round(loc / 32)))
+                return out
+            o += size + (size % 2)
+    except Exception:
+        pass
+    return []

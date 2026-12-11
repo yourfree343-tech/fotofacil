@@ -114,6 +114,8 @@ class LayerRow(QWidget):
         if layer.adjust:
             from . import imageops as ops
             sub.append("ajuste: " + ops.ADJUST[layer.adjust["key"]][0].lower())
+        if layer.style and any(v.get("on") for v in layer.style.values() if isinstance(v, dict)):
+            sub.append("fx")
         if layer.mask is not None and not layer.mask_on:
             sub.append("máscara desactivada")
         if layer.text:
@@ -326,7 +328,8 @@ class LayersPanel(QWidget):
             return
         m = QMenu(self)
         l = self.doc.layer
-        items = [("propiedades", "Propiedades…"), ("duplicar", "Duplicar"), ("nueva", "Nueva capa"), (None, None)]
+        items = [("propiedades", "Propiedades…"), ("estilo", "Estilo de capa…"), ("duplicar", "Duplicar"),
+                 ("nueva", "Nueva capa"), (None, None)]
         if l is not None and l.adjust:
             items.insert(0, ("ajuste", "Cambiar el ajuste…"))
         if l is not None and l.mask is None:

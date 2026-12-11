@@ -53,23 +53,25 @@ def new_image(w, h, color=None):
 
 class Layer:
     def __init__(self, name, image, x=0, y=0, visible=True, opacity=1.0, blend="normal", text=None,
-                 mask=None, mask_on=True, adjust=None):
+                 mask=None, mask_on=True, adjust=None, style=None):
         self.name, self.image, self.x, self.y = name, image, x, y
         self.visible, self.opacity, self.blend, self.text = visible, opacity, blend, text
         self.mask, self.mask_on, self.adjust = mask, mask_on, adjust
+        self.style = style            # estilos de capa (sombra, resplandor, trazo, color) o None
 
     def copy(self):
         """Copia ligera: la imagen y la máscara se comparten hasta que se pinte en una de las dos."""
         return Layer(self.name, QImage(self.image), self.x, self.y, self.visible, self.opacity, self.blend,
                      dict(self.text) if self.text else None, self.mask, self.mask_on,
-                     copy.deepcopy(self.adjust) if self.adjust else None)
+                     copy.deepcopy(self.adjust) if self.adjust else None,
+                     copy.deepcopy(self.style) if self.style else None)
 
     def rect(self):
         return QRect(self.x, self.y, self.image.width(), self.image.height())
 
 
 class State:
-    __slots__ = ("label", "w", "h", "layers", "active", "selection")
+    __slots__ = ("label", "w", "h", "layers", "active", "selection", "guides")
 
     def __init__(self, label, doc):
         self.label = label
@@ -77,6 +79,7 @@ class State:
         self.layers = [l.copy() for l in doc.layers]
         self.active = doc.active
         self.selection = doc.selection  # las máscaras nunca se modifican en el sitio
+        self.guides = list(doc.guides)
 
 
 class ImageDoc(QObject):
@@ -99,6 +102,7 @@ class ImageDoc(QObject):
         self.live = {}               # índice de capa → imagen provisional (vista previa al pintar o ajustar)
         self.live_mask = {}          # índice de capa → máscara provisional (al pintar en la máscara)
         self.edit_mask = False       # ¿se pinta en la máscara de la capa activa?
+        self.guides = []             # guías: ("h" | "v", posición en píxeles)
         self._masked = {}            # caché de capas con la máscara aplicada
         self.cache = new_image(self.width, self.height)
         self._sel_cache = None
@@ -158,6 +162,7 @@ class ImageDoc(QObject):
         self.active = min(st.active, len(self.layers) - 1)
         sel_changed = st.selection is not self.selection
         self.selection = st.selection
+        self.guides = list(st.guides)
         self.pos = i
         self.dirty = self.pos != self.saved_pos
         self.live.clear()
@@ -213,7 +218,10 @@ class ImageDoc(QObject):
                 continue
             img = self.live.get(i, l.image) if use_live else l.image
             pos = QPoint(l.x, l.y)
-            if mask is not None:
+            if ops.style_active(l.style):
+                styled = self._styled_image(img, mask, l.style, live=use_live and (i in self.live or i in self.live_mask))
+                img, pos = styled[0], QPoint(l.x - styled[1], l.y - styled[1])
+            elif mask is not None:
                 if use_live and i in self.live_mask:
                     img, pos = self._masked_part(img, mask, l, rect)
                 else:
@@ -225,6 +233,21 @@ class ImageDoc(QObject):
             painter.drawImage(pos, img)
         painter.setOpacity(1)
         painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
+
+    def _styled_image(self, img, mask, style, live=False):
+        import json
+        key = ("s", img.cacheKey(), json.dumps(style, sort_keys=True))
+        hit = None if live else self._masked.get(key)
+        if hit is not None and hit[0] is mask:
+            return hit[1]
+        src = ops.apply_mask(img, mask) if mask is not None else img
+        arr, pad = ops.apply_style(ops.to_premul(src), style)
+        res = (ops.from_premul(arr), pad)
+        if not live:
+            if len(self._masked) > 32:
+                self._masked.clear()
+            self._masked[key] = (mask, res)
+        return res
 
     def _masked_image(self, img, mask):
         key = img.cacheKey()
@@ -443,6 +466,7 @@ class ImageDoc(QObject):
         if self.selection is not None:
             import cv2
             self.selection = cv2.resize(self.selection, (w, h), interpolation=cv2.INTER_LINEAR)
+        self._guides_map(lambda o, p: (o, round(p * (sx if o == "v" else sy))))
         self._set_size(w, h)
 
     def resize_canvas(self, w, h, ax=0.5, ay=0.5, fill=None):
@@ -464,6 +488,7 @@ class ImageDoc(QObject):
             m = np.zeros((h, w), np.uint8)
             self._paste_mask(m, self.selection, dx, dy)
             self.selection = m if m.any() else None
+        self._guides_map(lambda o, p: (o, p + (dx if o == "v" else dy)))
         self._set_size(w, h)
 
     @staticmethod
@@ -501,6 +526,8 @@ class ImageDoc(QObject):
         if self.selection is not None:
             m = self.selection[r.y():r.bottom() + 1, r.x():r.right() + 1].copy()
             self.selection = m if m.any() else None
+        self._guides_map(lambda o, p: (o, p - (r.x() if o == "v" else r.y())))
+        self._guides_map(lambda o, p: (o, p) if 0 <= p <= (r.width() if o == "v" else r.height()) else None)
         self._set_size(r.width(), r.height())
 
     def rotate_image(self, deg):
@@ -522,6 +549,12 @@ class ImageDoc(QObject):
         if self.selection is not None:
             k = {90: -1, 180: 2, 270: 1}[deg]
             self.selection = np.ascontiguousarray(np.rot90(self.selection, k))
+        if deg == 90:
+            self._guides_map(lambda o, p: ("v", H - p) if o == "h" else ("h", p))
+        elif deg == 270:
+            self._guides_map(lambda o, p: ("v", p) if o == "h" else ("h", W - p))
+        else:
+            self._guides_map(lambda o, p: (o, (W if o == "v" else H) - p))
         if deg in (90, 270):
             self._set_size(H, W)
         else:
@@ -539,6 +572,11 @@ class ImageDoc(QObject):
             l.text = None
         if self.selection is not None:
             self.selection = np.ascontiguousarray(self.selection[:, ::-1] if horizontal else self.selection[::-1])
+        self._guides_map(lambda o, p: (o, (self.width if o == "v" else self.height) - p)
+                         if (o == "v") == horizontal else (o, p))
+
+    def _guides_map(self, f):
+        self.guides = [g for g in (f(o, p) for o, p in self.guides) if g is not None]
 
     def _set_size(self, w, h):
         self.width, self.height = int(w), int(h)
@@ -555,6 +593,10 @@ class ImageDoc(QObject):
         if lo.adjust:
             return False
         u = lo.rect().united(up.rect()) if not up.adjust else lo.rect()
+        for l_ in (lo, up):
+            if ops.style_active(l_.style) and not l_.adjust:
+                pd = ops.style_pad(l_.style)
+                u = u.united(l_.rect().adjusted(-pd, -pd, pd, pd))
         img = new_image(u.width(), u.height())
         p = QPainter(img)
         p.translate(-u.x(), -u.y())
@@ -563,7 +605,7 @@ class ImageDoc(QObject):
         b = up.copy()
         self.render(p, layers=[a, b] if up.visible else [a])
         p.end()
-        lo.image, lo.x, lo.y, lo.text, lo.mask = img, u.x(), u.y(), None, None
+        lo.image, lo.x, lo.y, lo.text, lo.mask, lo.style = img, u.x(), u.y(), None, None, None
         del self.layers[i]
         self.active = i - 1
         return True
@@ -582,7 +624,7 @@ class ImageDoc(QObject):
 
     def has_extras(self):
         """¿Hay máscaras o capas de ajuste? (los formatos planos no las guardan)"""
-        return any(l.mask is not None or l.adjust for l in self.layers)
+        return any(l.mask is not None or l.adjust or ops.style_active(l.style) for l in self.layers)
 
     def flatten(self):
         self.layers = [Layer("Fondo", self.flattened())]

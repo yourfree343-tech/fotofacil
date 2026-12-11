@@ -500,6 +500,141 @@ w.opts["focus"].update(size=30, hardness=100, strength=90, effect="smudge")
 drag(c9, [(120, 100)] + [(120 + i * 5, 100) for i in range(1, 17)])
 cc = px(d9, 170, 100)
 check(cc.green() < 230 and cc.red() > 200, f"el dedo arrastra el rojo ({cc.red()}, {cc.green()}, {cc.blue()})")
+
+# ================================================ 1.2: estilos, rango de color, sujeto, guías, pluma, licuar
+from fotofacil.dialogs import ColorRangeDialog, LayerStyleDialog, LiquifyDialog  # noqa: E402
+
+
+def send_screen(cv, kind, sp, mods=Qt.NoModifier):
+    t = {"press": QEvent.MouseButtonPress, "move": QEvent.MouseMove, "release": QEvent.MouseButtonRelease}[kind]
+    btn = Qt.LeftButton if kind != "move" else Qt.NoButton
+    ev = QMouseEvent(t, QPointF(*sp), cv.mapToGlobal(QPointF(*sp)), btn,
+                     Qt.LeftButton if kind != "release" else Qt.NoButton, mods)
+    QApplication.sendEvent(cv, ev)
+
+
+# ---- estilos de capa
+d10, c10 = gray_doc("Estilos", 255)
+sq = np.zeros((60, 60, 4), np.uint8)
+sq[..., 2] = 200
+sq[..., 3] = 255
+d10.add_layer(L2("Cuadro", ops.from_rgba(sq), 100, 60))
+d10.commit("Cuadro")
+st = {"shadow": {"on": True, "color": "#000000", "opacity": 80, "angle": 90, "distance": 12, "size": 2},
+      "stroke": {"on": True, "color": "#ff0000", "size": 3, "opacity": 100}}
+patch_dialog(LayerStyleDialog, st)
+w.layer_style()
+check(d10.layer.style == st and px(d10, 130, 128).red() < 120, f"sombra paralela ({px(d10, 130, 128).red()})")
+check(px(d10, 98, 90) == QColor(255, 0, 0), "trazo rojo alrededor de la capa")
+check(px(d10, 130, 90).blue() == 200, "la capa sigue encima de sus efectos")
+flat10 = ops.to_premul(d10.flattened())
+for ext in (".psd", ".ora"):
+    pth = os.path.join(OUT, "estilos" + ext)
+    fileio.save(d10, pth)
+    e = fileio.open_image(pth)
+    dif = int(np.abs(ops.to_premul(e.flattened()).astype(int) - flat10.astype(int)).max())
+    check(e.layers[-1].style == st and dif <= 1 and (e.layers[-1].x, e.layers[-1].y) == (100, 60),
+          f"guardar y abrir {ext} con estilo de capa (dif. {dif})")
+nl = len(d10.layers)
+w.layer_action("combinar")
+check(len(d10.layers) == nl - 1 and px(d10, 98, 90) == QColor(255, 0, 0), "combinar conserva el estilo en los píxeles")
+d10.undo()
+w.clear_layer_style()
+check(d10.layer.style is None and px(d10, 98, 90) == QColor(255, 255, 255), "quitar el estilo de capa")
+
+# ---- rango de color
+d11, c11 = gray_doc("Rango", 255)
+img = ops.to_rgba(d11.layers[0].image)
+img[:, :150, :3] = (200, 30, 30)
+img[:, 150:, :3] = (30, 60, 200)
+d11.layers[0].image = ops.from_rgba(img)
+d11.commit("Colores")
+patch_dialog(ColorRangeDialog, {"color": (200, 30, 30), "fuzziness": 40, "mode": "new"})
+w.color_range()
+check(d11.selection is not None and d11.selection[100, 50] == 255 and d11.selection[100, 250] == 0,
+      "rango de color selecciona el rojo")
+dlg = ColorRangeDialog(w, img, QColor("blue"))
+dlg._pick(10, 10)
+check(dlg.rgb() == (200, 30, 30), "rango de color: clic en la miniatura toma el color")
+dlg.deleteLater()
+
+# ---- sujeto y eliminar fondo (modelo U²-Net local)
+d12, c12 = gray_doc("Sujeto", 235, 320, 320)
+img = ops.to_rgba(d12.layers[0].image)
+yy2, xx2 = np.mgrid[0:320, 0:320]
+disc = (xx2 - 160) ** 2 + (yy2 - 170) ** 2 < 85 ** 2
+img[disc, :3] = (180, 60, 40)
+img[(xx2 - 160) ** 2 + (yy2 - 60) ** 2 < 40 ** 2, :3] = (220, 170, 140)
+d12.layers[0].image = ops.from_rgba(img)
+d12.commit("Figura")
+w.select_subject()
+sel = d12.selection
+check(sel is not None and sel[170, 160] > 200 and sel[10, 10] < 50, "seleccionar sujeto (centro dentro, esquina fuera)")
+w.remove_background()
+check(d12.layer.mask is not None and px(d12, 160, 170).alpha() > 200 and px(d12, 5, 5).alpha() < 60,
+      "eliminar fondo con una máscara")
+
+# ---- guías y reglas
+d13, c13 = gray_doc("Guías", 255)
+w.view_actions["rulers"].setChecked(True)
+target = c13.to_screen(QPointF(120, 100))
+send_screen(c13, "press", (target.x(), 8))
+send_screen(c13, "move", (target.x(), target.y()))
+send_screen(c13, "release", (target.x(), target.y()))
+check(d13.guides == [("h", 100)], f"nueva guía arrastrando desde la regla ({d13.guides})")
+d13.guides.append(("v", 120))
+d13.commit("Guía")
+w.select_tool("marquee")
+drag(c13, [(122, 97), (200, 160)])
+b = d13.selection_bounds()
+check((b.x(), b.y()) == (120, 100), f"la selección se ajusta a las guías ({b.x()}, {b.y()})")
+w.select_tool("move")
+gp = c13.to_screen(QPointF(120, 50))
+send_screen(c13, "press", (gp.x(), gp.y()))
+send_screen(c13, "move", (5, gp.y()))
+send_screen(c13, "release", (5, gp.y()))
+check(("v", 120) not in d13.guides, "arrastrar una guía a la regla la borra")
+pth = os.path.join(OUT, "guias.psd")
+fileio.save(d13, pth)
+check(fileio.open_image(pth).guides == d13.guides, "las guías se guardan en el PSD")
+w.rotate_image(90)
+check(d13.guides == [("v", 100)], f"girar la imagen gira las guías ({d13.guides})")
+w.view_actions["rulers"].setChecked(False)
+
+# ---- pluma
+d14, c14 = gray_doc("Pluma", 255)
+w.select_tool("pen")
+for pt_ in ((50, 50), (200, 50), (200, 150)):
+    click(c14, pt_)
+drag(c14, [(50, 150), (20, 170)])            # punto con curva
+click(c14, (50, 50))                        # cerrar
+check(c14.path_closed and len(c14.path) == 4, "la pluma dibuja y cierra un trazado")
+w.set_color(QColor(0, 0, 255))
+w.path_paint(False)
+check(px(d14, 120, 100) == QColor(0, 0, 255) and px(d14, 250, 100) == QColor(255, 255, 255), "rellenar el trazado")
+w.path_selection()
+check(d14.selection is not None and d14.selection[100, 120] == 255 and not c14.path, "trazado → selección")
+
+# ---- licuar
+d15, c15 = gray_doc("Licuar", 255)
+img = ops.to_rgba(d15.layers[0].image)
+img[:, 140:160, :3] = 0                      # barra negra vertical
+d15.layers[0].image = ops.from_rgba(img)
+d15.commit("Barra")
+
+
+def liq_exec(self):
+    for i in range(10):
+        self.stroke((150 * self.scale + i * 3, 100 * self.scale), (3.0, 0.0))
+    return LiquifyDialog.Accepted
+
+
+orig_liq = LiquifyDialog.exec
+LiquifyDialog.exec = liq_exec
+w.liquify()
+LiquifyDialog.exec = orig_liq
+check(d15.history[-1].label == "Licuar" and px(d15, 165, 100).red() < 100 and px(d15, 150, 10).red() < 30,
+      f"licuar empuja la barra ({px(d15, 165, 100).red()})")
 CurvesDialog.exec, AdjustDialog.exec = orig_exec_c, orig_exec_a
 
 for cv in w.canvases():

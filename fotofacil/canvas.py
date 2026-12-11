@@ -29,8 +29,11 @@ TOOL_NAMES = {
     "eraser": "Borrador", "clone": "Tampón de clonar", "heal": "Pincel corrector", "spot": "Corrector puntual",
     "tone": "Sobreexponer y subexponer", "focus": "Desenfocar, enfocar y dedo",
     "bucket": "Bote de pintura", "gradient": "Degradado",
-    "shape": "Formas", "text": "Texto", "hand": "Mano", "zoom": "Zoom",
+    "shape": "Formas", "text": "Texto", "hand": "Mano", "zoom": "Zoom", "pen": "Pluma",
 }
+RULER = 20                                # ancho de las reglas (píxeles de pantalla)
+SNAP = 7                                  # distancia para ajustarse a una guía (píxeles de pantalla)
+GUIDE_COLOR = QColor(0, 183, 255)
 
 _tip_cache = {}
 
@@ -88,6 +91,7 @@ class Canvas(QWidget):
     textRequested = Signal(QPoint, int)      # posición en la imagen, capa de texto a editar (-1 = nueva)
     cropChanged = Signal(bool)               # hay un recorte pendiente
     cropRequested = Signal(QRect)
+    pathChanged = Signal()
 
     def __init__(self, doc, opts, colors, pal=None):
         super().__init__()
@@ -111,6 +115,10 @@ class Canvas(QWidget):
         self.clone_src = None                 # origen del tampón (imagen)
         self.clone_delta = None
         self.crop_rect = None                 # QRectF en coordenadas de la imagen
+        self.view = {"rulers": False, "guides": True, "snap": True}   # la ventana lo sustituye por el suyo
+        self.path = []                        # pluma: [{"p", "cin", "cout"}] (QPointF en la imagen)
+        self.path_closed = False
+        self._guide_preview = None
         self._ants = 0
         self._ant_timer = QTimer(self)
         self._ant_timer.timeout.connect(self._tick_ants)
@@ -247,7 +255,242 @@ class Canvas(QWidget):
         p.setRenderHint(QPainter.Antialiasing)
         self._paint_selection(p)
         self._paint_overlay(p)
+        self._paint_path(p)
+        self._paint_guides(p)
+        if self.view.get("rulers"):
+            self._paint_rulers(p)
         p.end()
+
+    # ================================================================ reglas y guías
+    def _paint_guides(self, p):
+        lines = list(self.doc.guides) if self.view.get("guides") else []
+        if self._guide_preview is not None:
+            lines.append(self._guide_preview)
+        if not lines:
+            return
+        p.setRenderHint(QPainter.Antialiasing, False)
+        pen = QPen(GUIDE_COLOR, 1)
+        pen.setCosmetic(True)
+        p.setPen(pen)
+        for o, pos in lines:
+            if o == "v":
+                x = round(self.to_screen(QPointF(pos, 0)).x())
+                p.drawLine(x, 0, x, self.height())
+            else:
+                y = round(self.to_screen(QPointF(0, pos)).y())
+                p.drawLine(0, y, self.width(), y)
+        p.setRenderHint(QPainter.Antialiasing)
+
+    def _paint_rulers(self, p):
+        p.setRenderHint(QPainter.Antialiasing, False)
+        bg = QColor(self.pal.get("surface", "#f4f5f7"))
+        fg = QColor(self.pal.get("muted", "#6b7280"))
+        p.fillRect(0, 0, self.width(), RULER, bg)
+        p.fillRect(0, 0, RULER, self.height(), bg)
+        p.setPen(QPen(fg, 1))
+        p.drawLine(0, RULER, self.width(), RULER)
+        p.drawLine(RULER, 0, RULER, self.height())
+        step = next((s for s in (1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 5000, 10000)
+                     if s * self.zoom >= 60), 10000)
+        f = p.font()
+        f.setPointSizeF(7.5)
+        p.setFont(f)
+        for axis in ("x", "y"):
+            length = self.width() if axis == "x" else self.height()
+            off = self.offset.x() if axis == "x" else self.offset.y()
+            first = math.floor((RULER - off) / self.zoom / step) * step
+            v = first
+            while True:
+                sp = v * self.zoom + off
+                if sp > length:
+                    break
+                if sp >= RULER:
+                    for k in range(1, 5):
+                        sub = sp + step * self.zoom * k / 5
+                        if sub < length:
+                            if axis == "x":
+                                p.drawLine(round(sub), RULER - 4, round(sub), RULER)
+                            else:
+                                p.drawLine(RULER - 4, round(sub), RULER, round(sub))
+                    if axis == "x":
+                        p.drawLine(round(sp), 2, round(sp), RULER)
+                        p.drawText(round(sp) + 3, 11, str(v))
+                    else:
+                        p.drawLine(2, round(sp), RULER, round(sp))
+                        p.save()
+                        p.translate(11, round(sp) + 3)
+                        p.rotate(-90)
+                        p.drawText(-len(str(v)) * 6 - 2, 0, str(v))
+                        p.restore()
+                v += step
+        p.fillRect(0, 0, RULER, RULER, bg)
+        p.setRenderHint(QPainter.Antialiasing)
+
+    def _in_ruler(self, pos):
+        if not self.view.get("rulers"):
+            return None
+        if pos.y() < RULER and pos.x() >= RULER:
+            return "h"
+        if pos.x() < RULER and pos.y() >= RULER:
+            return "v"
+        return None
+
+    def _guide_at(self, pos):
+        if not self.view.get("guides"):
+            return None
+        for i, (o, v) in enumerate(self.doc.guides):
+            sp = self.to_screen(QPointF(v, v))
+            if (o == "v" and abs(sp.x() - pos.x()) <= 4) or (o == "h" and abs(sp.y() - pos.y()) <= 4):
+                return i
+        return None
+
+    def snap_value(self, v, axis):
+        """Ajusta una coordenada (de la imagen) a una guía o al borde del lienzo si está cerca."""
+        if not self.view.get("snap"):
+            return v
+        o = "v" if axis == "x" else "h"
+        targets = [0, self.doc.width if axis == "x" else self.doc.height]
+        if self.view.get("guides"):
+            targets += [g for k, g in self.doc.guides if k == o]
+        best = min(targets, key=lambda t: abs(t - v))
+        return best if abs(best - v) * self.zoom <= SNAP else v
+
+    def snap_point(self, ip):
+        return QPointF(self.snap_value(ip.x(), "x"), self.snap_value(ip.y(), "y"))
+
+    # ================================================================ pluma
+    def path_qt(self, pts=None, closed=None):
+        pts = self.path if pts is None else pts
+        closed = self.path_closed if closed is None else closed
+        qp = QPainterPath()
+        if not pts:
+            return qp
+        qp.moveTo(pts[0]["p"])
+        seq = pts + [pts[0]] if closed and len(pts) > 1 else pts
+        for a, b in zip(seq, seq[1:]):
+            qp.cubicTo(a["cout"], b["cin"], b["p"])
+        if closed:
+            qp.closeSubpath()
+        return qp
+
+    def _paint_path(self, p):
+        if not self.path:
+            return
+        t = QTransform(self.zoom, 0, 0, self.zoom, self.offset.x(), self.offset.y())
+        pts = list(self.path)
+        sp = t.map(self.path_qt())
+        if not self.path_closed and self.tool == "pen" and self._mouse is not None and not self._drag:
+            ghost = QPainterPath(t.map(pts[-1]["p"]))
+            ghost.cubicTo(t.map(pts[-1]["cout"]), QPointF(self._mouse), QPointF(self._mouse))
+            p.setPen(QPen(QColor(0, 120, 215, 120), 1, Qt.DashLine))
+            p.drawPath(ghost)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(255, 255, 255, 200), 3))
+        p.drawPath(sp)
+        p.setPen(QPen(QColor(0, 120, 215), 1.5))
+        p.drawPath(sp)
+        for i, n in enumerate(pts):
+            a = t.map(n["p"])
+            if self.tool == "pen" and (i == len(pts) - 1 or (self._drag and self._drag.get("idx") == i)):
+                for h in (n["cin"], n["cout"]):
+                    hs = t.map(h)
+                    if (hs - a).manhattanLength() > 1:
+                        p.setPen(QPen(QColor(0, 120, 215), 1))
+                        p.drawLine(a, hs)
+                        p.setBrush(QColor(0, 120, 215))
+                        p.drawEllipse(hs, 3, 3)
+            p.setPen(QPen(QColor(0, 120, 215), 1))
+            p.setBrush(QColor(0, 120, 215) if i == 0 and not self.path_closed else QColor("white"))
+            p.drawRect(QRectF(a.x() - 3.5, a.y() - 3.5, 7, 7))
+
+    def _pen_press(self, pos, ip):
+        if self.path:
+            first = self.to_screen(self.path[0]["p"])
+            if not self.path_closed and len(self.path) >= 2 and (first - pos).manhattanLength() <= 9:
+                self.path_closed = True
+                self.message.emit("Trazado cerrado. Ahora puedes convertirlo en selección, rellenarlo o contornearlo.")
+                self.pathChanged.emit()
+                self.update()
+                return
+            for i, n in enumerate(self.path):
+                if (self.to_screen(n["p"]) - pos).manhattanLength() <= 8:
+                    self._drag = dict(kind="pen_move", idx=i, start=ip, orig=dict(n))
+                    return
+            if self.path_closed:
+                self.path, self.path_closed = [], False
+        ip = self.snap_point(ip)
+        self.path.append({"p": ip, "cin": QPointF(ip), "cout": QPointF(ip)})
+        self._drag = dict(kind="pen_new", idx=len(self.path) - 1)
+        self.pathChanged.emit()
+        self.update()
+
+    def _pen_drag(self, ip):
+        d = self._drag
+        n = self.path[d["idx"]]
+        if d["kind"] == "pen_new":
+            n["cout"] = QPointF(ip)
+            n["cin"] = n["p"] * 2 - ip
+        else:
+            delta = ip - d["start"]
+            o = d["orig"]
+            n["p"], n["cin"], n["cout"] = o["p"] + delta, o["cin"] + delta, o["cout"] + delta
+        self.update()
+
+    def clear_path(self):
+        self.path, self.path_closed = [], False
+        self.pathChanged.emit()
+        self.update()
+
+    def _path_mask(self):
+        img = QImage(self.doc.width, self.doc.height, QImage.Format_Grayscale8)
+        img.fill(0)
+        p = QPainter(img)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.fillPath(self.path_qt(closed=True), QColor(255, 255, 255))
+        p.end()
+        return ops.to_gray(img)
+
+    def path_to_selection(self):
+        if len(self.path) < 2:
+            self.message.emit("Dibuja un trazado con la pluma: clic para cada punto, arrastra para hacer curvas.")
+            return False
+        self.doc.set_selection(self._path_mask())
+        self.doc.commit("Selección desde trazado")
+        return True
+
+    def path_paint(self, stroke=False, width=3):
+        """Rellena o contornea el trazado con el color principal en la capa (o en su máscara)."""
+        if len(self.path) < 2:
+            self.message.emit("Primero dibuja un trazado con la pluma.")
+            return False
+        layer = self._layer_ready()
+        if layer is None:
+            return False
+        if layer.adjust and not self.doc.painting_mask():
+            return False
+        self.doc.ensure_covers_canvas(layer)
+        on_mask = self.doc.painting_mask()
+        fg = self.colors()[0]
+        if on_mask:
+            g = qGray(fg.rgb())
+            fg = QColor(g, g, g)
+        img = ops.gray_image(layer.mask) if on_mask else layer.image.copy()
+        p = QPainter(img)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.translate(-layer.x, -layer.y)
+        if stroke:
+            p.setPen(QPen(fg, width, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.setBrush(Qt.NoBrush)
+            p.drawPath(self.path_qt())
+        else:
+            p.fillPath(self.path_qt(closed=True), fg)
+        p.end()
+        if on_mask:
+            layer.mask = ops.luminance(ops.to_premul(img))
+        else:
+            layer.image, layer.text = img, None
+        self.doc.commit("Contornear trazado" if stroke else "Rellenar trazado")
+        return True
 
     def _ant_pens(self):
         w = QPen(QColor(255, 255, 255), 1)
@@ -390,6 +633,15 @@ class Canvas(QWidget):
             return
         if e.button() != Qt.LeftButton:
             return
+        r = self._in_ruler(pos)
+        if r:
+            self._drag = dict(kind="guide", orient=r, index=None)
+            return
+        if self.tool in ("move", "pen", "hand") or e.modifiers() & Qt.ControlModifier:
+            gi = self._guide_at(pos)
+            if gi is not None and self.tool != "pen":
+                self._drag = dict(kind="guide", orient=self.doc.guides[gi][0], index=gi)
+                return
         mods = e.modifiers()
         alt = bool(mods & Qt.AltModifier)
         shift = bool(mods & Qt.ShiftModifier)
@@ -415,7 +667,11 @@ class Canvas(QWidget):
             self._begin_stroke(ip, line=shift and self._last_paint is not None)
         elif t in ("marquee", "ellipse_sel", "lasso"):
             op = "add" if shift and not alt else "sub" if alt and not shift else "and" if (alt and shift) else "new"
+            if t != "lasso":
+                ip = self.snap_point(ip)
             self._drag = dict(kind="select", op=op, start=ip, end=ip, points=[ip], path=None)
+        elif t == "pen":
+            self._pen_press(pos, ip)
         elif t == "wand":
             self._wand(ip, shift, alt)
         elif t == "move":
@@ -442,12 +698,29 @@ class Canvas(QWidget):
         self.cursorInfo.emit(info)
         d = self._drag
         if d is None:
-            if self.tool in PAINT_TOOLS:
+            if self.tool in PAINT_TOOLS or (self.tool == "pen" and self.path):
                 self.update()
+            g = self._guide_at(pos) if (self.tool in ("move", "hand") or e.modifiers() & Qt.ControlModifier) else None
+            if g is not None:
+                self.setCursor(Qt.SplitHCursor if self.doc.guides[g][0] == "v" else Qt.SplitVCursor)
+            elif self._in_ruler(pos):
+                self.setCursor(Qt.ArrowCursor)
+            elif self.tool != "crop":
+                self._update_cursor()
             if self.tool == "crop" and self.crop_rect is not None:
                 self._crop_cursor(pos)
             return
         k = d["kind"]
+        if k == "guide":
+            v = ip.x() if d["orient"] == "v" else ip.y()
+            v = round(self.snap_value(v, "x" if d["orient"] == "v" else "y")) if d["index"] is not None else round(v)
+            self._guide_preview = (d["orient"], v)
+            self.cursorInfo.emit(f"Guía: {v} px")
+            self.update()
+            return
+        if k in ("pen_new", "pen_move"):
+            self._pen_drag(ip)
+            return
         if k == "pan":
             delta = pos - d["last"]
             d["last"] = pos
@@ -457,7 +730,7 @@ class Canvas(QWidget):
         elif k == "stroke":
             self._stroke_to(ip)
         elif k == "select":
-            d["end"] = ip
+            d["end"] = ip if self.tool == "lasso" else self.snap_point(ip)
             if self.tool == "lasso":
                 d["points"].append(ip)
             d["path"] = self._select_path(d, e.modifiers())
@@ -470,7 +743,7 @@ class Canvas(QWidget):
             d["end"] = ip
             self._render_gradient()
         elif k == "shape":
-            d["end"] = ip
+            d["end"] = self.snap_point(ip)
             self._render_shape(e.modifiers() & Qt.ShiftModifier)
         elif k == "crop":
             self._crop_drag(ip, e.modifiers())
@@ -481,6 +754,12 @@ class Canvas(QWidget):
             return
         k = d["kind"]
         self._drag = None
+        if k == "guide":
+            self._end_guide(d, e.position())
+            return
+        if k in ("pen_new", "pen_move"):
+            self.update()
+            return
         if k == "pan":
             self._update_cursor()
         elif k == "stroke":
@@ -501,6 +780,25 @@ class Canvas(QWidget):
                 self._commit_overlay("Forma", d)
         elif k == "crop":
             self._normalize_crop()
+        self.update()
+
+    def _end_guide(self, d, pos):
+        g = self._guide_preview
+        self._guide_preview = None
+        inside = QRectF(self.rect()).contains(pos) and not self._in_ruler(pos)
+        if g is not None:
+            lim = self.doc.width if g[0] == "v" else self.doc.height
+            inside = inside and -1 <= g[1] <= lim + 1
+        if d["index"] is None:
+            if g is not None and inside:
+                self.doc.guides.append(g)
+                self.doc.commit("Nueva guía")
+        elif not inside:
+            del self.doc.guides[d["index"]]
+            self.doc.commit("Borrar guía")
+        elif g is not None and g != self.doc.guides[d["index"]]:
+            self.doc.guides[d["index"]] = g
+            self.doc.commit("Mover guía")
         self.update()
 
     def mouseDoubleClickEvent(self, e):
@@ -540,6 +838,19 @@ class Canvas(QWidget):
                 return
             if k == Qt.Key_Escape:
                 self.cropCancel()
+                return
+        if self.tool == "pen" and self.path:
+            if k in (Qt.Key_Return, Qt.Key_Enter):
+                if self.path_to_selection():
+                    self.clear_path()
+                return
+            if k == Qt.Key_Escape:
+                self.clear_path()
+                return
+            if k == Qt.Key_Backspace and not self.path_closed:
+                self.path.pop()
+                self.pathChanged.emit()
+                self.update()
                 return
         if self.tool == "move" and k in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down):
             step = 10 if e.modifiers() & Qt.ShiftModifier else 1
@@ -989,7 +1300,21 @@ class Canvas(QWidget):
             self.doc.set_live(self.doc.active, d["live"], u.translated(layer.x, layer.y))
         else:
             old = layer.rect()
-            layer.x, layer.y = d["lx"] + dx, d["ly"] + dy
+            nx, ny = d["lx"] + dx, d["ly"] + dy
+            if self.view.get("snap") and not (mods & Qt.AltModifier):
+                w_, h_ = layer.image.width(), layer.image.height()
+                for edge in (0, w_ / 2, w_):
+                    sv = self.snap_value(nx + edge, "x")
+                    if sv != nx + edge:
+                        nx = round(sv - edge)
+                        break
+                for edge in (0, h_ / 2, h_):
+                    sv = self.snap_value(ny + edge, "y")
+                    if sv != ny + edge:
+                        ny = round(sv - edge)
+                        break
+            layer.x, layer.y = nx, ny
+            d["dx"], d["dy"] = nx - d["lx"], ny - d["ly"]
             self.doc.composite(old.united(layer.rect()))
 
     def _end_move(self, d):
@@ -1187,6 +1512,7 @@ class Canvas(QWidget):
             r.moveLeft(min(max(r.left(), 0), self.doc.width - r.width()))
             r.moveTop(min(max(r.top(), 0), self.doc.height - r.height()))
         else:
+            ip = self.snap_point(ip)
             x = min(max(ip.x(), 0), self.doc.width)
             y = min(max(ip.y(), 0), self.doc.height)
             if "l" in h:

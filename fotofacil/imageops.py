@@ -3,6 +3,8 @@
 Las capas son QImage ARGB32 premultiplicadas. Los ajustes trabajan con RGBA sin premultiplicar (uint8);
 los desenfoques y escalados, con los píxeles premultiplicados para que no salgan halos oscuros en los bordes.
 """
+import os
+
 import cv2
 import numpy as np
 from PySide6.QtCore import QPointF
@@ -605,3 +607,160 @@ def default_values(key):
 
 def run_adjust(key, rgba, vals):
     return ADJUST[key][1](rgba, **vals)
+
+
+# ================================================================ sujeto y fondo (modelo U²-Net local)
+_net = None
+MODEL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "modelos", "u2netp.onnx")
+
+
+def subject_mask(rgba):
+    """Máscara (uint8) del sujeto principal de la foto, calculada sin internet con U²-Net (u2netp)."""
+    global _net
+    if _net is None:
+        _net = cv2.dnn.readNetFromONNX(MODEL)
+    h, w = rgba.shape[:2]
+    rgb = rgba[..., :3].astype(np.float32)
+    al = rgba[..., 3:4].astype(np.float32) / 255
+    rgb = rgb * al + 255 * (1 - al)                     # lo transparente se trata como blanco
+    x = cv2.resize(rgb, (320, 320), interpolation=cv2.INTER_AREA) / 255
+    x = (x - np.array([0.485, 0.456, 0.406], np.float32)) / np.array([0.229, 0.224, 0.225], np.float32)
+    _net.setInput(np.ascontiguousarray(x.transpose(2, 0, 1)[None], dtype=np.float32))
+    m = _net.forward()[0, 0]
+    m = (m - m.min()) / max(1e-6, float(m.max() - m.min()))
+    m = cv2.resize(m, (w, h), interpolation=cv2.INTER_CUBIC)
+    m = np.clip((m - 0.12) / 0.76, 0, 1)                # bordes un poco más definidos
+    m = (m * 255).astype(np.uint8)
+    return np.minimum(m, rgba[..., 3])
+
+
+# ================================================================ rango de color
+def color_range(rgba, color, fuzziness=40):
+    """Selección suave de los píxeles parecidos a `color` (r, g, b), medido en Lab. fuzziness: 0-200."""
+    lab = cv2.cvtColor(np.ascontiguousarray(rgba[..., :3]), cv2.COLOR_RGB2LAB).astype(np.float32)
+    ref = cv2.cvtColor(np.array([[color]], np.uint8), cv2.COLOR_RGB2LAB).astype(np.float32)[0, 0]
+    d = np.sqrt(((lab - ref) ** 2).sum(axis=2))
+    f = max(1.0, float(fuzziness))
+    m = np.clip(1 - (d - f * 0.5) / (f * 0.5 + 1e-6), 0, 1) if f > 1 else (d < 1).astype(np.float32)
+    m = m * (rgba[..., 3] > 0)
+    return (m * 255).astype(np.uint8)
+
+
+# ================================================================ estilos de capa
+STYLE_DEFAULTS = {
+    "shadow": {"on": False, "color": "#000000", "opacity": 60, "angle": 120, "distance": 8, "size": 10},
+    "glow": {"on": False, "color": "#ffe680", "opacity": 75, "size": 14},
+    "stroke": {"on": False, "color": "#000000", "size": 3, "opacity": 100},
+    "overlay": {"on": False, "color": "#e5484d", "opacity": 100},
+}
+
+
+def style_active(style):
+    return bool(style) and any(v.get("on") for v in style.values() if isinstance(v, dict))
+
+
+def style_pad(style):
+    p = 0
+    s = style.get("shadow", {})
+    if s.get("on"):
+        p = max(p, int(s["distance"] + s["size"] * 2 + 2))
+    g = style.get("glow", {})
+    if g.get("on"):
+        p = max(p, int(g["size"] * 2 + 2))
+    k = style.get("stroke", {})
+    if k.get("on"):
+        p = max(p, int(k["size"] + 2))
+    return p
+
+
+def _hex(c):
+    c = c.lstrip("#")
+    return np.array([int(c[4:6], 16), int(c[2:4], 16), int(c[0:2], 16)], np.float32)   # BGR
+
+
+def _effect_layer(alpha, color, opacity):
+    """Capa BGRA premultiplicada (float) de un color con una transparencia dada."""
+    a = alpha * (opacity / 100)
+    out = np.empty(alpha.shape + (4,), np.float32)
+    out[..., :3] = _hex(color) * a[..., None]
+    out[..., 3] = a * 255
+    return out
+
+
+def _over(dst, src):
+    """src sobre dst (BGRA premultiplicado float 0-255)."""
+    return src + dst * (1 - src[..., 3:4] / 255)
+
+
+def apply_style(bgra, style):
+    """Aplica sombra, resplandor, trazo y superposición de color. Devuelve (BGRA uint8 premultiplicado, margen)."""
+    pad = style_pad(style)
+    src = cv2.copyMakeBorder(bgra, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=(0, 0, 0, 0)).astype(np.float32)
+    alpha = src[..., 3] / 255
+    out = np.zeros_like(src)
+    s = style.get("shadow", {})
+    if s.get("on"):
+        ang = np.deg2rad(s["angle"])
+        dx, dy = -np.cos(ang) * s["distance"], np.sin(ang) * s["distance"]
+        a = cv2.warpAffine(alpha, np.float32([[1, 0, dx], [0, 1, dy]]), (alpha.shape[1], alpha.shape[0]))
+        if s["size"] > 0:
+            a = cv2.GaussianBlur(a, (0, 0), s["size"] / 2)
+        out = _over(out, _effect_layer(a, s["color"], s["opacity"]))
+    g = style.get("glow", {})
+    if g.get("on") and g["size"] > 0:
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (int(g["size"] // 2) * 2 + 1,) * 2)
+        a = cv2.GaussianBlur(cv2.dilate(alpha, k), (0, 0), g["size"] / 2)
+        out = _over(out, _effect_layer(np.clip(a * 1.4, 0, 1), g["color"], g["opacity"]))
+    k_ = style.get("stroke", {})
+    if k_.get("on") and k_["size"] > 0:
+        inside = (alpha > 0.5).astype(np.uint8)
+        dist = cv2.distanceTransform(1 - inside, cv2.DIST_L2, 5)
+        a = np.clip(k_["size"] + 0.5 - dist, 0, 1)
+        a = np.maximum(a, alpha)
+        out = _over(out, _effect_layer(a, k_["color"], k_["opacity"]))
+    layer = src
+    o = style.get("overlay", {})
+    if o.get("on"):
+        t = o["opacity"] / 100
+        col = _hex(o["color"])[None, None, :] * src[..., 3:4] / 255
+        layer = src.copy()
+        layer[..., :3] = src[..., :3] * (1 - t) + col * t
+    out = _over(out, layer)
+    return np.clip(np.round(out), 0, 255).astype(np.uint8), pad
+
+
+# ================================================================ licuar
+def liquify_brush(dx, dy, cx, cy, radius, mode, strength, vx=0.0, vy=0.0):
+    """Modifica en el sitio el campo de desplazamiento (dx, dy) con una pincelada de Licuar.
+
+    mode: push (empujar en la dirección vx, vy), bloat (engordar), pucker (encoger), restore (reconstruir).
+    El campo dice, para cada píxel de destino, de dónde se toma el color: destino(x) = origen(x + d(x)).
+    """
+    h, w = dx.shape
+    r = int(radius)
+    x0, x1, y0, y1 = max(0, int(cx) - r), min(w, int(cx) + r + 1), max(0, int(cy) - r), min(h, int(cy) + r + 1)
+    if x1 <= x0 or y1 <= y0:
+        return
+    yy, xx = np.mgrid[y0:y1, x0:x1].astype(np.float32)
+    ox, oy = xx - cx, yy - cy
+    d = np.sqrt(ox * ox + oy * oy) / max(1.0, radius)
+    f = np.clip(1 - d, 0, 1)
+    f = f * f * (3 - 2 * f) * strength
+    sx, sy = dx[y0:y1, x0:x1], dy[y0:y1, x0:x1]
+    if mode == "push":
+        sx -= vx * f
+        sy -= vy * f
+    elif mode in ("bloat", "pucker"):
+        k = 0.12 * f * (1 if mode == "bloat" else -1)
+        sx -= ox * k
+        sy -= oy * k
+    elif mode == "restore":
+        sx *= 1 - f * 0.5
+        sy *= 1 - f * 0.5
+
+
+def liquify_apply(bgra, dx, dy):
+    """Aplica el campo de desplazamiento a una imagen BGRA premultiplicada del mismo tamaño."""
+    h, w = dx.shape
+    gx, gy = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
+    return cv2.remap(bgra, gx + dx, gy + dy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)

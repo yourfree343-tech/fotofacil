@@ -32,6 +32,10 @@ def diagnostico(out):
         ops.spot_heal(pm, mk, 4)
         ops.curves(a, rgb=[[0, 0], [128, 170], [255, 255]])
         lines.append("Corrector, corrector puntual y curvas: bien")
+        sm = ops.subject_mask(a)
+        st = {k: dict(v, on=True) for k, v in ops.STYLE_DEFAULTS.items()}
+        ops.apply_style(pm, st)
+        lines.append(f"Modelo de sujeto ({sm.shape[1]}x{sm.shape[0]}) y estilos de capa: bien")
         d.new_adjust_layer("invert", {})
         d.layers[1].mask = np.full((60, 80), 255, np.uint8)
         d.composite()

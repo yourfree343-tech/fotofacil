@@ -34,6 +34,7 @@ subprocess.check_call([
     sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--windowed",
     "--name", EXE_NAME, "--icon", "icono.ico", "--version-file", "version_info.txt",
     "--hidden-import", "truststore",
+    "--add-data", f"fotofacil{os.sep}modelos{os.sep}u2netp.onnx{os.pathsep}fotofacil{os.sep}modelos",
     "--exclude-module", "PySide6.QtWebEngineCore", "--exclude-module", "PySide6.QtPdf",
     "--exclude-module", "PySide6.Qt3DCore", "--exclude-module", "PySide6.QtQuick",
     "--exclude-module", "PySide6.QtWebEngineWidgets", "--exclude-module", "PySide6.QtMultimedia",
