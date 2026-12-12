@@ -2,7 +2,7 @@
 
 Uso: .venv\\Scripts\\python tests\\prueba_auto.py <carpeta de salida>
 Pinta, borra, clona, selecciona, rellena, hace degradados, formas y texto, mueve capas, recorta, aplica ajustes
-y filtros, deshace y rehace, y guarda y vuelve a abrir en PSD, ORA, PNG, JPG y WebP. Debe terminar con «TODO OK».
+y filtros, deshace y rehace, y guarda y vuelve a abrir en PSD, ORA, PNG, JPG, WebP y AVIF. Debe terminar con «TODO OK».
 """
 import os
 import sys
@@ -257,17 +257,20 @@ check(len(doc.layers) == nl - 1, "combinar hacia abajo")
 flat_before = ops.to_premul(doc.flattened())
 
 # ------------------------------------------------ guardar y abrir
-for ext in (".psd", ".ora", ".png", ".jpg", ".webp"):
+for ext in (".psd", ".ora", ".png", ".jpg", ".webp", ".avif"):
     p = os.path.join(OUT, "prueba" + ext)
     fileio.save(doc, p)
     d2 = fileio.open_image(p)
     a = ops.to_premul(d2.flattened())
-    lossy = ext in (".jpg", ".webp")      # con pérdida: se mide el percentil 99, no el peor píxel de un borde
+    lossy = ext in (".jpg", ".webp", ".avif")      # con pérdida: se mide el percentil 99, no el peor píxel de un borde
     dif = np.abs(a.astype(int) - flat_before.astype(int)) if a.shape == flat_before.shape else None
     diff = 999 if dif is None else int(np.percentile(dif, 99) if lossy else dif.max())
     tol = 40 if lossy else 0
     layers_ok = len(d2.layers) == len(doc.layers) if ext in (".psd", ".ora") else len(d2.layers) == 1
     check(diff <= tol and layers_ok, f"guardar y abrir {ext} ({os.path.getsize(p) // 1024} KB, {len(d2.layers)} capas, dif. {diff})")
+fileio._heif()
+from PIL import Image as _PILImage  # noqa: E402
+check(".heic" in _PILImage.registered_extensions() and "*.heic" in fileio.OPEN_FILTER, "lector de fotos HEIC del iPhone")
 w.open_path(os.path.join(OUT, "prueba.psd"))
 check(w.doc.path.endswith("prueba.psd") and len(w.doc.layers) == len(doc.layers), "abrir PSD en una pestaña")
 w.doc.layer.name = "Renombrada ñ"

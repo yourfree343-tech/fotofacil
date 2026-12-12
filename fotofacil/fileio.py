@@ -4,6 +4,7 @@
   analizador propio de los registros de capa (nombre, opacidad, modo, visibilidad) y Pillow para los píxeles.
 - ORA (OpenRaster, el formato con capas de GIMP y Krita): un ZIP con stack.xml y un PNG por capa.
 - PNG, JPG, WebP, BMP, TIFF, GIF, ICO: con Qt (y Pillow si Qt no puede).
+- Fotos del móvil: HEIC/HEIF (iPhone) con pi-heif (solo lee; sin codificadores GPL) y AVIF con Pillow (lee y guarda).
 """
 import io
 import json
@@ -22,11 +23,13 @@ from .document import ORA_KEY, ORA_TO_MODE, PSD_KEY, PSD_TO_MODE, ImageDoc, Laye
 PREMUL = QImage.Format_ARGB32_Premultiplied
 LAYERED = {".psd", ".ora"}
 FLAT_WRITE = {".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".webp": "WEBP", ".bmp": "BMP",
-              ".tif": "TIFF", ".tiff": "TIFF"}
+              ".tif": "TIFF", ".tiff": "TIFF", ".avif": "AVIF"}
+PIL_WRITE = {".avif"}         # Qt no trae AVIF: se guarda con Pillow
 NO_ALPHA = {".jpg", ".jpeg", ".bmp"}
 
-OPEN_FILTER = ("Imágenes (*.psd *.ora *.png *.jpg *.jpeg *.webp *.bmp *.gif *.tif *.tiff *.ico *.jfif);;"
-               "Photoshop (*.psd);;OpenRaster (*.ora);;PNG (*.png);;JPEG (*.jpg *.jpeg *.jfif);;WebP (*.webp);;"
+OPEN_FILTER = ("Imágenes (*.psd *.ora *.png *.jpg *.jpeg *.webp *.heic *.heif *.avif *.bmp *.gif *.tif *.tiff *.ico "
+               "*.jfif);;Photoshop (*.psd);;OpenRaster (*.ora);;PNG (*.png);;JPEG (*.jpg *.jpeg *.jfif);;WebP (*.webp);;"
+               "Fotos del móvil (*.heic *.heif *.avif);;"
                "Todos los archivos (*.*)")
 
 
@@ -65,11 +68,21 @@ def _read_flat(data):
     if img.isNull():
         try:
             from PIL import Image, ImageOps
+            _heif()
             im = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGBA")
             img = ops.from_rgba(np.asarray(im))
         except Exception as e:
             raise OpenError(f"No se reconoce el formato de la imagen ({r.errorString() or e}).")
     return img.convertToFormat(PREMUL)
+
+
+def _heif():
+    """Registra en Pillow el lector de HEIC/HEIF (las fotos del iPhone)."""
+    try:
+        import pi_heif
+        pi_heif.register_heif_opener()
+    except Exception:
+        pass
 
 
 def image_from_bytes(data):
@@ -95,6 +108,12 @@ def save(doc, path, quality=92):
 
 def write_flat(doc, ext, quality=92, image=None):
     img = image if image is not None else doc.flattened(Qt.white if ext in NO_ALPHA else None)
+    if ext in PIL_WRITE:
+        from PIL import Image
+        arr = ops.to_rgba(img.convertToFormat(PREMUL))
+        out = io.BytesIO()
+        Image.fromarray(np.ascontiguousarray(arr), "RGBA").save(out, "AVIF", quality=int(quality))
+        return out.getvalue()
     if ext in NO_ALPHA:
         img = img.convertToFormat(QImage.Format_RGB32)
     buf = QBuffer()

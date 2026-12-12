@@ -1,5 +1,11 @@
 # Novedades
 
+## 1.3.0
+- **Abre las fotos del iPhone (.heic, .heif)** y las imágenes **AVIF** de los móviles y de internet, ya giradas
+  como se hicieron.
+- **Guarda y exporta en AVIF**: ocupa menos que JPG con la misma calidad y admite transparencia.
+- Al instalar, FotoFácil se añade a «Abrir con» también para HEIC y AVIF.
+
 ## 1.2.0
 - **Eliminar fondo** (Capa) y **seleccionar sujeto** (Selección): detectan la persona u objeto principal de la foto en tu PC, sin internet. El fondo se oculta con una máscara, así que puedes retocar el borde pintando.
 - **Estilos de capa**: sombra paralela, resplandor exterior, trazo y superposición de color, con vista previa. Ideal para textos y logos.

@@ -987,7 +987,7 @@ class MainWindow(QMainWindow):
             if self._has_layers(d) and ext not in fileio.LAYERED:
                 ext = ".psd"
             suggested = base + (ext or ".png")
-        filters = ["Photoshop (*.psd)", "PNG (*.png)", "JPEG (*.jpg *.jpeg)", "WebP (*.webp)",
+        filters = ["Photoshop (*.psd)", "PNG (*.png)", "JPEG (*.jpg *.jpeg)", "WebP (*.webp)", "AVIF (*.avif)",
                    "OpenRaster (*.ora)", "BMP (*.bmp)", "TIFF (*.tif *.tiff)"]
         sel_ext = os.path.splitext(suggested)[1].lower()
         sel = next((f for f in filters if f"*{sel_ext}" in f), filters[0])
@@ -1037,7 +1037,8 @@ class MainWindow(QMainWindow):
             return
         base = os.path.splitext(d.path)[0] if d.path else os.path.join(self._last_dir(), os.path.splitext(d.name)[0])
         last = self.settings.value("export/ext", ".png")
-        filters = ["PNG (*.png)", "JPEG (*.jpg *.jpeg)", "WebP (*.webp)", "BMP (*.bmp)", "TIFF (*.tif *.tiff)"]
+        filters = ["PNG (*.png)", "JPEG (*.jpg *.jpeg)", "WebP (*.webp)", "AVIF (*.avif)", "BMP (*.bmp)",
+                   "TIFF (*.tif *.tiff)"]
         sel = next((f for f in filters if f"*{last}" in f), filters[0])
         path, chosen = QFileDialog.getSaveFileName(self, "Exportar como", base + last, ";;".join(filters), sel)
         if not path:

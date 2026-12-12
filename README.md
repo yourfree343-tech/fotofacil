@@ -25,7 +25,8 @@ El programa busca actualizaciones al iniciarse (se puede desactivar en el menú 
 - **Filtros:** licuar, desenfoques, enfocar, ruido, pixelar, viñeta, relieve, bordes.
 - **Eliminar fondo** y **seleccionar sujeto** sin internet, con un modelo que funciona en tu PC.
 - Reglas y guías (se guardan en el PSD) con ajuste automático.
-- **Archivos:** PSD de Photoshop con capas, OpenRaster, PNG, JPG, WebP, BMP y TIFF.
+- **Archivos:** PSD de Photoshop con capas, OpenRaster, PNG, JPG, WebP, AVIF, BMP y TIFF; abre también las fotos
+  del iPhone (HEIC).
 - Varias imágenes en pestañas, historial de 40 pasos, tema claro y oscuro:
 
 ![FotoFácil en tema oscuro](docs/captura_oscuro.png)
@@ -39,7 +40,7 @@ Python 3.11 + PySide6 + NumPy + OpenCV + Pillow.
 
 ```
 py -3.11 -m venv .venv
-.venv\Scripts\pip install pyside6 numpy opencv-python-headless pillow truststore pyinstaller
+.venv\Scripts\pip install pyside6 numpy opencv-python-headless pillow pi-heif truststore pyinstaller
 .venv\Scripts\python main.py
 ```
 

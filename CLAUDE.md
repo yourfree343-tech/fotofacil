@@ -2,7 +2,7 @@
 
 Editor de imágenes con capas para Windows, al estilo de Photoshop. Editor: Agencia Daga (no poner nombres de personas en la app).
 Hermano de PDFácil (`..\editor-pdf`): misma base (tema, iconos, actualizador, instalador). Toda la interfaz va en español.
-Python 3.11 + PySide6 + NumPy + OpenCV (headless) + Pillow.
+Python 3.11 + PySide6 + NumPy + OpenCV (headless) + Pillow + pi-heif.
 
 ## Comandos
 - Ejecutar: `.venv\Scripts\python main.py [imagen]`
@@ -23,7 +23,8 @@ Python 3.11 + PySide6 + NumPy + OpenCV (headless) + Pillow.
 - `canvas.py`: el lienzo (zoom, desplazamiento) y todas las herramientas (pinceles de efecto con `_update_effect`;
   corrector y corrector puntual se calculan al soltar en `_finish_heal`; el dedo, en `_smudge`).
 - `imageops.py`: numpy ↔ QImage, ajustes, filtros, varita mágica, máscaras.
-- `fileio.py`: PSD (lector y escritor propios), ORA, formatos planos.
+- `fileio.py`: PSD (lector y escritor propios), ORA, formatos planos. HEIC con `pi-heif` (solo lectura; no uses
+  `pillow-heif`, que trae el codificador x265, GPL) y AVIF con Pillow (Qt no lo trae: se guarda con Pillow).
 - `main_window.py` (menús, operaciones, ajustes con `ADJUST`), `panels.py` (capas, historial, colores), `dialogs.py`.
 - `theme.py`, `icons.py`, `updater.py`: copiados de PDFácil (cambian los nombres de carpetas temporales).
 

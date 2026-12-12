@@ -802,7 +802,7 @@ class ExportDialog(QDialog):
         self.info = QLabel()
         self.info.setObjectName("muted")
         self.ow, self.oh = w, h
-        if ext in (".jpg", ".jpeg", ".webp"):
+        if ext in (".jpg", ".jpeg", ".webp", ".avif"):
             f.addRow("Calidad", self.quality)
         f.addRow("Tamaño", self.scale)
         f.addRow("", self.info)
