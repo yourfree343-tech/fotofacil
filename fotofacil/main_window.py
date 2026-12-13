@@ -364,6 +364,8 @@ class MainWindow(QMainWindow):
         self.a_export = A("Exportar como…", self.export, "Ctrl+Alt+Shift+W", icon="export",
                           tip="Exportar una copia en PNG, JPG o WebP")
         m.addAction(self.a_export)
+        self.a_print = A("Imprimir…", self.print_image, "Ctrl+P", icon="print", tip="Imprimir la imagen (Ctrl+P)")
+        m.addAction(self.a_print)
         m.addSeparator()
         m.addAction(A("Colocar imagen como capa…", self.place_image, "Ctrl+Shift+P"))
         m.addSeparator()
@@ -562,7 +564,7 @@ class MainWindow(QMainWindow):
         tb.setMovable(False)
         tb.setIconSize(QSize(20, 20))
         self.addToolBar(Qt.TopToolBarArea, tb)
-        for a in (self.a_new, self.a_open, self.a_save, self.a_export):
+        for a in (self.a_new, self.a_open, self.a_save, self.a_export, self.a_print):
             tb.addAction(a)
         tb.addSeparator()
         tb.addAction(self.a_undo)
@@ -1030,6 +1032,40 @@ class MainWindow(QMainWindow):
         else:
             self.statusBar().showMessage(f"Guardado: {path}", 5000)
         return True
+
+    def print_image(self):
+        """Vista previa propia: el diálogo moderno de Windows 11 no la dibuja en programas de escritorio."""
+        from PySide6.QtGui import QPageLayout
+        from PySide6.QtPrintSupport import QPrinter, QPrintPreviewDialog
+        d = self.doc
+        if not d:
+            return
+        img = d.flattened(Qt.white)
+        pr = QPrinter(QPrinter.HighResolution)
+        pr.setDocName(d.name)
+        pr.setPageOrientation(QPageLayout.Landscape if img.width() > img.height() else QPageLayout.Portrait)
+        dlg = QPrintPreviewDialog(pr, self)
+        dlg.setWindowTitle(f"{APP} - Vista previa de impresión")
+        dlg.resize(max(900, self.width() * 3 // 4), max(700, self.height() * 9 // 10))
+        dlg.paintRequested.connect(lambda p: self._paint_image(img, p))
+        if dlg.exec():                   # la vista previa se cierra aceptada al imprimir
+            self.statusBar().showMessage("Enviado a la impresora.", 5000)
+
+    @staticmethod
+    def _paint_image(img, pr):
+        """La imagen centrada y ajustada a la hoja; nunca más grande que su tamaño real (sus ppp, o 96)."""
+        p = QPainter()
+        if not p.begin(pr):
+            return
+        area = p.viewport()
+        dpi = img.dotsPerMeterX() * 0.0254
+        dpi = dpi if dpi >= 30 else 96
+        real = pr.resolution() / dpi
+        k = min(area.width() / img.width(), area.height() / img.height(), real)
+        w, h = int(img.width() * k), int(img.height() * k)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        p.drawImage(QRect(area.x() + (area.width() - w) // 2, area.y() + (area.height() - h) // 2, w, h), img)
+        p.end()
 
     def export(self):
         d = self.doc

@@ -1,5 +1,9 @@
 # Novedades
 
+## 1.4.0
+- **Imprimir** (Archivo › Imprimir…, Ctrl+P): con vista previa; la imagen se centra y se ajusta a la hoja, y el
+  papel se pone en horizontal si la foto es apaisada.
+
 ## 1.3.0
 - **Abre las fotos del iPhone (.heic, .heif)** y las imágenes **AVIF** de los móviles y de internet, ya giradas
   como se hicieron.
