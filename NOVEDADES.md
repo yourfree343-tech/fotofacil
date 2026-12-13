@@ -1,5 +1,10 @@
 # Novedades
 
+## 1.4.1
+- **La vista previa sale en el cuadro de impresión de Windows 11** (el de siempre, con la impresora, las copias,
+  el color y la orientación), en lugar del aviso «Esta aplicación no admite la vista previa de impresión».
+  Ya no hay una pantalla propia antes de imprimir.
+
 ## 1.4.0
 - **Imprimir** (Archivo › Imprimir…, Ctrl+P): con vista previa; la imagen se centra y se ajusta a la hoja, y el
   papel se pone en horizontal si la foto es apaisada.

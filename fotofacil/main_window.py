@@ -1034,13 +1034,35 @@ class MainWindow(QMainWindow):
         return True
 
     def print_image(self):
-        """Vista previa propia: el diálogo moderno de Windows 11 no la dibuja en programas de escritorio."""
-        from PySide6.QtGui import QPageLayout
-        from PySide6.QtPrintSupport import QPrinter, QPrintPreviewDialog
+        """Cuadro de impresión de Windows con la vista previa (winprint)."""
+        from . import winprint
         d = self.doc
         if not d:
             return
         img = d.flattened(Qt.white)
+        dpi = img.dotsPerMeterX() * 0.0254
+        dpi = dpi if dpi >= 30 else 96
+
+        class Pages:
+            count = staticmethod(lambda: 1)
+            page = staticmethod(lambda i, _dpi: (img, (img.width() / dpi, img.height() / dpi)))
+
+        try:
+            sent = winprint.print_pages(self, d.name, Pages(), landscape=img.width() > img.height(),
+                                        page_ranges=False)
+        except winprint.Unsupported:
+            return self._print_qt(img)
+        except Exception as e:
+            QMessageBox.warning(self, APP, f"No se pudo imprimir:\n{e}")
+            return
+        if sent:
+            self.statusBar().showMessage("Enviado a la impresora.", 5000)
+
+    def _print_qt(self, img):
+        """Impresión de Qt (Windows sin el cuadro moderno)."""
+        from PySide6.QtGui import QPageLayout
+        from PySide6.QtPrintSupport import QPrinter, QPrintPreviewDialog
+        d = self.doc
         pr = QPrinter(QPrinter.HighResolution)
         pr.setDocName(d.name)
         pr.setPageOrientation(QPageLayout.Landscape if img.width() > img.height() else QPageLayout.Portrait)
